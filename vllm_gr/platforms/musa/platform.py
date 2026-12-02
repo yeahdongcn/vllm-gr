@@ -24,6 +24,8 @@ class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     def check_environment(self) -> dict[str, str]:
         return {"vllm": require_runtime_version("vllm", "0.32.0")}
 
+    supports_unconstrained = True
+
     def get_attention_execution(self) -> BeamAttentionExecution:
         from .attention import EagerBeamAttention
 
