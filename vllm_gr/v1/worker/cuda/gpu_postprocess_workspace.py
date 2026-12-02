@@ -261,16 +261,9 @@ def initialize_beam_postprocess_workspaces(
     """
 
     device = torch.device(getattr(runner, "device", "cpu"))
-    if device.type == "cpu":
+    if device.type not in ("cuda", "musa"):
         return None
-    provider_has_selector = False
-    if device.type != "cuda":
-        from vllm_gr.platforms.interface import FullVocabularyProvider
-        from vllm_gr.platforms.registry import get_active_backend
-
-        provider_has_selector = isinstance(get_active_backend(), FullVocabularyProvider)
-        if not provider_has_selector:
-            return None
+    provider_has_selector = device.type == "musa"
 
     from vllm_gr.config import resolve_candidate_width
     from vllm_gr.config.models import ConstraintMode, configured_constraint_mode
