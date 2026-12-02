@@ -518,7 +518,16 @@ class GPUBeamStageRunner:
         self.explicit_fa_version = configured_fa_version(host)
         settings = self.gr_settings
         slice_request = 0
-        if backend is None and self.hooks.supports_transposed_head:
+        self.full_vocabulary_selector = None
+        if beam.state.device.type == "musa":
+            from vllm_gr.platforms.musa.topk import full_vocabulary_topk_out
+
+            self.full_vocabulary_selector = full_vocabulary_topk_out
+        if (
+            backend is None
+            and self.full_vocabulary_selector is None
+            and self.hooks.supports_transposed_head
+        ):
             slice_request = (
                 SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
             )
@@ -971,6 +980,13 @@ class GPUBeamStageRunner:
                             device_step=self.constraint_steps,
                             specialize_steps=self.hooks.specialize_constraint_steps,
                         )
+                elif self.full_vocabulary_selector is not None:
+                    self.full_vocabulary_selector(
+                        model_output[:rows],
+                        self.temperatures[:rows],
+                        *candidates,
+                        self.counts[:rows],
+                    )
                 else:
                     sliced = self.hidden is not None
                     logits = None if sliced else model_output[:rows]
