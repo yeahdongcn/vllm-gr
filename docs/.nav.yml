@@ -8,6 +8,7 @@ nav:
         - getting_started/installation.md
         - CUDA: getting_started/installation/gpu.md
         - Ascend NPU: getting_started/installation/npu.md
+        - MUSA: user_guide/musa_quickstart.md
     - OneRec model: models/onerec.md
     - Serving:
       - serving/README.md

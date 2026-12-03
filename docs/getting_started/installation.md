@@ -9,6 +9,7 @@ and vendor runtime you will use.
 | --- | --- |
 | CUDA (NVIDIA GPU) | [CUDA installation](installation/gpu.md) |
 | Ascend NPU | [Ascend NPU installation](installation/npu.md) |
+| MUSA (Moore Threads GPU) | [MUSA quickstart](../user_guide/musa_quickstart.md) |
 
 ## Runtime compatibility
 
@@ -29,14 +30,14 @@ validated vendor stack.
 
 ## Shared steps
 
-Both guides assume a checkout of this repository:
+The guides assume a checkout of this repository:
 
 ```bash
 git clone https://github.com/vllm-project/vllm-gr.git
 cd vllm-gr
 ```
 
-Set `VLLM_GR_TARGET_DEVICE` to `cuda` or `npu` when installing. When the
+Set `VLLM_GR_TARGET_DEVICE` to `cuda`, `npu`, or `musa` when installing. When the
 variable is unset, `setup.py` tries to detect the Torch backend. An isolated
 build may have no Torch installation, in which case the build defaults to
 CUDA.
