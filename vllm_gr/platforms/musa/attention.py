@@ -2,7 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Eager grouped-query attention over a shared prompt and private Beam suffixes."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
 import torch
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.beam.session import BeamSearchSession
 
 
 def eager_beam_decode(
@@ -51,7 +58,7 @@ def write_suffix_kv(
     curr_value: torch.Tensor,
     slot: int,
     decode_step: int,
-    beam_session: object = None,
+    beam_session: BeamSearchSession | None = None,
 ) -> None:
     """Append the current token to the request-major decode pool."""
     width = curr_key.shape[0]
@@ -131,7 +138,6 @@ class EagerBeamAttention:
 
     @staticmethod
     def cascade_attention(
-        *,
         output,
         query,
         key_cache,
@@ -144,6 +150,7 @@ class EagerBeamAttention:
         s_aux=None,
         alibi_slopes=None,
         beam_pool=None,
+        *,
         prefill_flash_attn_version=None,
     ) -> None:
         if (
@@ -196,7 +203,6 @@ class EagerBeamAttention:
 
     def prefill_attention(
         self,
-        *,
         output,
         query,
         key_cache,
@@ -208,6 +214,7 @@ class EagerBeamAttention:
         vllm_flash_attn_version,
         s_aux=None,
         alibi_slopes=None,
+        *,
         dense_prefill="off",
     ) -> None:
         if (
