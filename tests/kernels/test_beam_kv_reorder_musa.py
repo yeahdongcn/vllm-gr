@@ -9,7 +9,9 @@ from vllm_gr.platforms.musa.attention import reorder_suffix_kv
 pytestmark = [pytest.mark.l1, pytest.mark.cpu_test]
 
 
-@pytest.mark.parametrize(
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.cpu_test  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
     ("parent_ids", "active_mask", "step", "execute"),
     [
         ([1, 0, 1], [True, True, True], 1, True),
