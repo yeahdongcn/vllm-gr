@@ -182,24 +182,31 @@ class EagerBeamAttention:
                     )
                 )
             return
-        if metadata.std_indices is not None or metadata.num_reqs != 1 or beam_pool is None:
-            raise ValueError("Eager MUSA Beam decode requires one dedicated Beam request")
+        if metadata.std_indices is not None or beam_pool is None:
+            raise ValueError("Eager MUSA Beam decode requires a dedicated Beam batch")
         session = metadata.beam_session
-        width = session.beam_width
+        width = getattr(session, "request_width", session.beam_width)
+        if metadata.num_reqs * width != session.beam_width:
+            raise ValueError("MUSA Beam decode requires request-major KV rows")
         length = metadata.incremental_suffix_kv_len
         slot = session.slot
-        output[:width].copy_(
-            eager_beam_decode(
-                query[:width],
+        # GPUBeamAttentionBatch flattens the request and Beam axes of the KV pool.
+        # Each request's rows still attend to its own paged prompt.
+        for request in range(metadata.num_reqs):
+            rows = slice(request * width, (request + 1) * width)
+            result = eager_beam_decode(
+                query[rows],
                 key_cache,
                 value_cache,
-                metadata.prefix_block_table[0],
-                metadata.prefix_seqlens_kv_cpu[0],
-                beam_pool.unshared_key[slot, :width, :, :length],
-                beam_pool.unshared_value[slot, :width, :, :length],
+                metadata.prefix_block_table[request],
+                metadata.prefix_seqlens_kv_cpu[request],
+                beam_pool.unshared_key[slot, rows, :, :length],
+                beam_pool.unshared_value[slot, rows, :, :length],
                 scale,
             )
-        )
+            if metadata.beam_active_mask is not None:
+                result.masked_fill_(~metadata.beam_active_mask[rows, None, None], 0)
+            output[rows].copy_(result)
 
     def prefill_attention(
         self,

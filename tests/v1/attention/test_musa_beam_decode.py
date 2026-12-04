@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+# mypy: disallow-untyped-decorators=False
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_gr.platforms.musa.attention import EAGER_BEAM_ATTENTION
+
+pytestmark = [pytest.mark.cpu_test, pytest.mark.l2]
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+def test_musa_eager_beam_decode_isolates_requests(batch_size: int) -> None:
+    rng = torch.Generator().manual_seed(8)
+    width, kv_heads, query_heads, dim = 3, 2, 4, 4
+    rows = batch_size * width
+    query = torch.randn(rows + 1, query_heads, dim, generator=rng)
+    active = torch.tensor([True, False, True] * batch_size)
+    query[:rows][~active] = torch.nan
+    key_cache = torch.randn(5, 2, kv_heads, dim, generator=rng)
+    value_cache = torch.randn(5, 2, kv_heads, dim, generator=rng)
+    key_cache[0].fill_(torch.nan)
+    value_cache[0].fill_(torch.nan)
+    key_cache[1, 1].fill_(torch.nan)
+    value_cache[1, 1].fill_(torch.nan)
+    key_cache[2, 1].fill_(torch.nan)
+    value_cache[2, 1].fill_(torch.nan)
+    blocks = torch.tensor([[4, 1, 0], [2, 0, 0]])[:batch_size]
+    prefix_lengths = [3, 1][:batch_size]
+    suffix_length = 2
+    slot = 1 if batch_size == 1 else 0
+    key_pool = torch.randn(2, rows + 1, kv_heads, 3, dim, generator=rng)
+    value_pool = torch.randn(2, rows + 1, kv_heads, 3, dim, generator=rng)
+    for pool in (key_pool, value_pool):
+        pool[1 - slot].fill_(torch.nan)
+        pool[slot, :rows, :, suffix_length:].fill_(torch.nan)
+        pool[slot, :rows][~active] = torch.nan
+
+    session = SimpleNamespace(slot=slot, beam_width=rows)
+    if batch_size > 1:
+        session.request_width = width
+    metadata = SimpleNamespace(
+        std_indices=None,
+        num_reqs=batch_size,
+        prefix_indices=torch.arange(rows),
+        beam_session=session,
+        incremental_suffix_kv_len=suffix_length,
+        prefix_block_table=blocks,
+        prefix_seqlens_kv_cpu=prefix_lengths,
+        beam_active_mask=active,
+    )
+    output = torch.full_like(query, -100)
+    scale = dim**-0.5
+    EAGER_BEAM_ATTENTION.cascade_attention(
+        output,
+        query,
+        key_cache,
+        value_cache,
+        metadata,
+        sliding_window_size=None,
+        scale=scale,
+        logits_soft_cap=0,
+        vllm_flash_attn_version=None,
+        beam_pool=SimpleNamespace(unshared_key=key_pool, unshared_value=value_pool),
+    )
+
+    expected = torch.zeros_like(query[:rows])
+    for row in active.nonzero().flatten().tolist():
+        request = row // width
+        prefix_length = prefix_lengths[request]
+        key = torch.cat(
+            (
+                key_cache[blocks[request]].flatten(0, 1)[:prefix_length],
+                key_pool[slot, row, :, :suffix_length].transpose(0, 1),
+            )
+        ).repeat_interleave(query_heads // kv_heads, dim=1)
+        value = torch.cat(
+            (
+                value_cache[blocks[request]].flatten(0, 1)[:prefix_length],
+                value_pool[slot, row, :, :suffix_length].transpose(0, 1),
+            )
+        ).repeat_interleave(query_heads // kv_heads, dim=1)
+        weights = ((key * query[row]).sum(dim=-1) * scale).softmax(dim=0)
+        expected[row] = (weights[..., None] * value).sum(dim=0)
+    torch.testing.assert_close(output[:rows], expected)
+    torch.testing.assert_close(output[rows:], torch.full_like(output[rows:], -100))
