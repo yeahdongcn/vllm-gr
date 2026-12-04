@@ -67,7 +67,25 @@ def ascend_platform_plugin() -> str | None:
     return None
 
 
-BUILTIN_PROBES = {"cuda": cuda_platform_plugin, "ascend": ascend_platform_plugin}
+def musa_platform_plugin() -> str | None:
+    from vllm.platforms import current_platform
+
+    if current_platform.device_type != "musa":
+        return None
+
+    if any(
+        qualified_class_name(cls) == "vllm_musa.platform.MUSAPlatformBase"
+        for cls in type(current_platform).__mro__
+    ):
+        return "vllm_gr.platforms.musa.platform.MUSAPlatform"
+    return None
+
+
+BUILTIN_PROBES = {
+    "cuda": cuda_platform_plugin,
+    "ascend": ascend_platform_plugin,
+    "musa": musa_platform_plugin,
+}
 
 
 def _origin(entry: metadata.EntryPoint) -> str:

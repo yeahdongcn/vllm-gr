@@ -868,3 +868,34 @@ def test_beam_full_graph_ready_ignores_other_native_graphs() -> None:
 
 
 pytestmark = pytest.mark.cpu_test
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_gpu_prepare_forwards_cached_decode_logits_option(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    prefill_logits = object()
+    prepare_prefill = Mock(return_value=prefill_logits)
+    monkeypatch.setattr(gpu_patch, "try_prepare_gr_prefill_inputs", prepare_prefill)
+    expected = (object(), object(), 3)
+    scheduler_output = SimpleNamespace(beam_data={})
+    runner = SimpleNamespace()
+
+    def original(
+        self: SimpleNamespace,
+        output: SimpleNamespace,
+        counts: list[int],
+        *,
+        use_cached_decode_logits_indices: bool,
+    ) -> tuple[object, object, int]:
+        assert self is runner
+        assert output is scheduler_output
+        assert counts == [1]
+        assert use_cached_decode_logits_indices is True
+        return expected
+
+    wrapped = gpu_patch.make_patched_prepare_inputs_gpu(original)
+    assert wrapped(runner, scheduler_output, [1], use_cached_decode_logits_indices=True) == expected
+    prepare_prefill.assert_not_called()
+    assert wrapped(runner, scheduler_output, [1]) == (prefill_logits, None, 1)
+    prepare_prefill.assert_called_once_with(runner, scheduler_output, [1])

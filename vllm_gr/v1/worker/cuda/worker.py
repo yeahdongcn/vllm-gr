@@ -14,11 +14,7 @@ from vllm.tracing import instrument
 from vllm.utils.mem_utils import MemorySnapshot, format_gib
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.utils import report_usage_stats
-from vllm.v1.worker.gpu_worker import (
-    Worker,
-    _num_workspace_lanes,
-    init_worker_distributed_environment,
-)
+from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environment
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.workspace import init_workspace_manager
 
@@ -30,6 +26,7 @@ logger = init_logger(__name__)
 
 
 class CudaGRWorker(Worker):
+    gr_device_type = "cuda"
     get_gr_beam_graph_runtime_stats = get_beam_graph_runtime_stats
     gr_freeze_gc_after_warmup = freeze_gc_after_warmup
     reload_trie = reload_trie
@@ -53,12 +50,24 @@ class CudaGRWorker(Worker):
 
         return CudaGRModelRunnerV1
 
+    def init_gr_workspace(self, num_ubatches: int) -> None:
+        from vllm.v1.worker.gpu_worker import _num_workspace_lanes
+
+        init_workspace_manager(
+            self.device,
+            num_ubatches,
+            _num_workspace_lanes(self.vllm_config, self.use_v2_model_runner),
+        )
+
+    def _check_device_arch(self) -> None:
+        """Validate the selected device for vendor-specific builds."""
+
     @instrument(span_name="Init device")
     def init_device(self):
         from .numpy_staging import install_numpy_staging
 
         install_numpy_staging()
-        if self.device_config.device_type == "cuda":
+        if self.device_config.device_type == self.gr_device_type:
             # This env var set by Ray causes exceptions with graph building.
             os.environ.pop("NCCL_ASYNC_ERROR_HANDLING", None)
             parallel_config = self.parallel_config
@@ -119,8 +128,9 @@ class CudaGRWorker(Worker):
             visible_device_index = current_platform.logical_device_id_to_visible_device_id(
                 self.local_rank
             )
-            self.device = torch.device(f"cuda:{visible_device_index}")
+            self.device = torch.device(self.gr_device_type, visible_device_index)
             torch.accelerator.set_device_index(self.device)
+            self._check_device_arch()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
@@ -156,11 +166,7 @@ class CudaGRWorker(Worker):
 
         # DSpark target and draft CUDA graphs retain workspace views concurrently.
         num_ubatches = 2 if self.vllm_config.parallel_config.enable_dbo else 1
-        init_workspace_manager(
-            self.device,
-            num_ubatches,
-            _num_workspace_lanes(self.vllm_config, self.use_v2_model_runner),
-        )
+        self.init_gr_workspace(num_ubatches)
 
         self.model_runner = self.get_model_runner_cls()(self.vllm_config, self.device)
 
