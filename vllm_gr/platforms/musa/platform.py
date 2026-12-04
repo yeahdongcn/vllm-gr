@@ -22,6 +22,7 @@ class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     backend_id = "musa"
     native_platform_type = NativeMUSAPlatform
     default_use_v2_model_runner = False
+    default_worker_decision = True
 
     def get_gr_worker_cls(self) -> str:
         return "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"
