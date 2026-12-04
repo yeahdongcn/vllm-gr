@@ -6,7 +6,7 @@ import logging
 import os
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, create_autospec
 
 import pytest
 
@@ -435,17 +435,65 @@ def test_profile_rejects_bound_runtime_and_preserves_non_beam(
     original.assert_called_once_with(worker)
 
 
-def test_prepare_inputs_preserves_native_batch_state_for_ordinary_requests() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    ("args", "kwargs"),
+    [
+        pytest.param((), {}, id="vllm-030"),
+        pytest.param((0,), {}, id="vllm-032-positional"),
+        pytest.param((), {"num_active_loras": 2}, id="vllm-032-keyword"),
+    ],
+)
+def test_prepare_inputs_preserves_native_batch_state_for_ordinary_requests(
+    args: tuple[int, ...], kwargs: dict[str, int]
+) -> None:
     from vllm.config import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    def native_v030(
+        runner: Any, scheduler_output: Any, batch_req_state: Any, batch_desc: Any
+    ) -> None:
+        pass
+
+    def native_v032(
+        runner: Any,
+        scheduler_output: Any,
+        batch_req_state: Any,
+        batch_desc: Any,
+        num_active_loras: int,
+    ) -> None:
+        pass
 
     worker, state, result = object(), object(), object()
     scheduled = SimpleNamespace(num_scheduled_tokens={"ordinary": 2})
     desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 1)
-    native = Mock(return_value=result)
-    prepared = v2.make_patched_prepare_inputs_v2(native)(worker, scheduled, state, desc)
+    native = create_autospec(native_v032 if args or kwargs else native_v030, return_value=result)
+    prepare = v2.make_patched_prepare_inputs_v2(native)
+    assert prepare is not native
+    prepared = prepare(worker, scheduled, state, desc, *args, **kwargs)
     assert prepared is result
-    native.assert_called_once_with(worker, scheduled, state, desc)
+    native.assert_called_once_with(worker, scheduled, state, desc, *args, **kwargs)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_prepare_inputs_uses_gr_prefill_only_for_supported_native_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker, scheduled, state, desc = (object() for _ in range(4))
+    gr_batch, native_batch = object(), object()
+    prepare_gr = Mock(return_value=gr_batch)
+    monkeypatch.setattr(v2, "try_prepare_gr_prefill_inputs_v2", prepare_gr)
+    native = Mock(return_value=native_batch)
+    setattr(native, _patch_contracts._WORKER_V2_PREPARE_PATCH_MARKER, False)
+    prepare = v2.make_patched_prepare_inputs_v2(native)
+
+    assert prepare(worker, scheduled, state, desc) is gr_batch
+    prepare_gr.assert_called_once_with(worker, scheduled, state, desc)
+    native.assert_not_called()
+
+    prepare_gr.reset_mock()
+    assert prepare(worker, scheduled, state, desc, 0) is native_batch
+    native.assert_called_once_with(worker, scheduled, state, desc, 0)
+    prepare_gr.assert_not_called()
 
 
 pytestmark = pytest.mark.cpu_test
