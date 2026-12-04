@@ -217,6 +217,67 @@ def test_worker_reports_loaded_table_not_configuration():
     assert loaded_constraint_trie_count(worker) == 3
 
 
+@pytest.mark.l1
+@pytest.mark.parametrize("argument_style", ["positional", "keyword"])
+@pytest.mark.parametrize("mode", ["beam_tp2", "beam_tp1", "native_tp2", "invalid_tp2"])
+def test_musa_tp2_engine_startup_selects_all_rank_executor(argument_style, mode, monkeypatch):
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+    from tests.helpers.gr_config import set_deployment
+    from vllm_gr.config.models import ConstraintConfig, GRConfig
+    from vllm_gr.v1.engine.multiproc_executor import GRMultiprocExecutor
+
+    monkeypatch.setattr(
+        "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", Mock()
+    )
+    config = SimpleNamespace(
+        additional_config={},
+        device_config=SimpleNamespace(device_type="musa"),
+        model_config=SimpleNamespace(enforce_eager=mode != "invalid_tp2"),
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        use_v2_model_runner=False,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1 if mode == "beam_tp1" else 2,
+            distributed_executor_backend="mp",
+            nnodes=1,
+            disable_custom_all_reduce=True,
+        ),
+    )
+    if mode != "native_tp2":
+        GRConfig(
+            beam_max_width=4, beam_worker_decision=True, constraint=ConstraintConfig()
+        ).write_to_vllm_config(config)
+        set_deployment(config, prefill_graph_enabled=False)
+    engine = SimpleNamespace(step=Mock())
+
+    def original(self, vllm_config, executor_class):
+        self.vllm_config = vllm_config
+        self.executor_class = executor_class
+        self.scheduler = SimpleNamespace()
+        self.model_executor = SimpleNamespace(collective_rpc=Mock(return_value=[1, 1]))
+
+    initialize = make_patched_engine_init(original)
+
+    def start():
+        if argument_style == "positional":
+            initialize(engine, config, MultiprocExecutor)
+        else:
+            initialize(engine, vllm_config=config, executor_class=MultiprocExecutor)
+
+    if mode == "invalid_tp2":
+        with pytest.raises(ValueError, match="requires TP=1"):
+            start()
+        assert not hasattr(engine, "executor_class")
+        return
+
+    start()
+    expected = GRMultiprocExecutor if mode == "beam_tp2" else MultiprocExecutor
+    assert engine.executor_class is expected
+    if mode != "native_tp2":
+        assert engine.step_fn is engine.step
+        assert engine.batch_queue is None
+
+
 def worker_receipt(scheduler: Any, scheduled: Any) -> ModelRunnerOutput:
     """Build deterministic CPU stage, final-output and fallback retirement receipts."""
     if getattr(scheduled, GR_RETIRE_OUTPUT_ATTR, None) is not None:

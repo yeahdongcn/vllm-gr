@@ -32,8 +32,28 @@ def make_patched_engine_init(original):
 
     @wraps(original)
     def initialize(self, *args, **kwargs):
-        original(self, *args, **kwargs)
         from vllm_gr.config import GRConfig
+        from vllm_gr.config.execution import validate_gr_execution_config
+
+        vllm_config = args[0] if args else kwargs.get("vllm_config")
+        if (
+            getattr(getattr(vllm_config, "device_config", None), "device_type", None) == "musa"
+            and GRConfig.from_vllm_config(vllm_config).beam_max_width is not None
+            and vllm_config.parallel_config.tensor_parallel_size != 1
+        ):
+            validate_gr_execution_config(vllm_config)
+            from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+            from vllm_gr.v1.engine.multiproc_executor import GRMultiprocExecutor
+
+            executor_class = args[1] if len(args) > 1 else kwargs.get("executor_class")
+            if executor_class is not MultiprocExecutor:
+                raise ValueError("MUSA TP=2 Beam requires vLLM's multiprocessing executor")
+            if len(args) > 1:
+                args = (args[0], GRMultiprocExecutor, *args[2:])
+            else:
+                kwargs["executor_class"] = GRMultiprocExecutor
+        original(self, *args, **kwargs)
         from vllm_gr.v1.engine.core import loaded_constraint_trie_count
         from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
 

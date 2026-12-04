@@ -660,7 +660,7 @@ def test_native_engine_does_not_inherit_gr_defaults_or_parallelism_limits(
     assert GRConfig.from_vllm_config(native_host).beam_max_width is None
     gr = prepared_engine_args(model=str(tmp_path), tensor_parallel_size=2, gr={})
     assert "vllm_gr" in gr.additional_config and gr.max_model_len == 8192
-    with pytest.raises(ValueError, match="TP/PP/DP/DCP/PCP=1"):
+    with pytest.raises(ValueError, match="requires TP=1"):
         arg_utils_gr.create_engine_config(gr)
 
 

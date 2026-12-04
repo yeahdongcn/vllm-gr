@@ -4,7 +4,7 @@
 
 from typing import Any
 
-from vllm_gr.config.models import GRConfig
+from vllm_gr.config.models import GRConfig, deployment_for
 
 
 def require_beam_config(config: object) -> None:
@@ -18,6 +18,24 @@ def validate_gr_execution_config(config: Any) -> None:
     validate_gr_execution_runtime(config)
 
 
+def supports_musa_beam_tp2(config: Any) -> bool:
+    """Match the local eager TP2 executor and worker contract."""
+    parallel = getattr(config, "parallel_config", None)
+    device = getattr(config, "device_config", None)
+    model = getattr(config, "model_config", None)
+    return (
+        getattr(device, "device_type", None) == "musa"
+        and parallel is not None
+        and getattr(parallel, "tensor_parallel_size", 1) == 2
+        and parallel.distributed_executor_backend == "mp"
+        and parallel.nnodes == 1
+        and parallel.disable_custom_all_reduce
+        and getattr(model, "enforce_eager", False)
+        and not getattr(config, "use_v2_model_runner", False)
+        and not deployment_for(config).prefill_graph_enabled
+    )
+
+
 def validate_gr_execution_runtime(config: Any) -> None:
     """Validate runtime capabilities after the persistent protocol is admitted."""
     if not config.scheduler_config.async_scheduling:
@@ -27,15 +45,19 @@ def validate_gr_execution_runtime(config: Any) -> None:
     if getattr(config.scheduler_config, "long_prefill_token_threshold", 0):
         raise ValueError("beam_search does not support partial Prefill scheduling")
     parallel = getattr(config, "parallel_config", None)
+    if getattr(parallel, "tensor_parallel_size", 1) != 1 and not supports_musa_beam_tp2(config):
+        raise ValueError(
+            "Asynchronous scheduling requires TP=1 or single-node MUSA TP=2 with "
+            "ModelRunner V1, eager execution, mp, disabled Prefill graph and disabled custom all-reduce"
+        )
     for name in (
-        "tensor_parallel_size",
         "pipeline_parallel_size",
         "data_parallel_size",
         "decode_context_parallel_size",
         "prefill_context_parallel_size",
     ):
         if getattr(parallel, name, 1) != 1:
-            raise ValueError("Asynchronous scheduling requires TP/PP/DP/DCP/PCP=1")
+            raise ValueError("Asynchronous scheduling requires PP/DP/DCP/PCP=1")
     if getattr(parallel, "use_ubatching", False):
         raise ValueError("Asynchronous scheduling does not support microbatching")
     for name in ("speculative_config", "lora_config", "kv_transfer_config", "ec_transfer_config"):

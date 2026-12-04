@@ -144,11 +144,14 @@ patches:
   installer: vllm_gr.v1.engine.engine_core_patch.apply_engine_core_request_patches
   activation: the shared EngineCore plan, including the sanitized NPU child entrypoint, detects incomplete request
     dispatch or Trie-capacity initialization; the constructor also verifies actual Worker readiness before accepting
-    requests; the same installer mounts hot-update utilities independently of the optional management listener
+    requests and selects the all-worker Beam executor for supported MUSA TP=2 configurations; the same installer
+    mounts hot-update utilities independently of the optional management listener
   validator_or_test:
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_request_group
   - vllm_gr.v1.engine.engine_core_patch.validate_engine_core_entrypoint_patch
   - tests/v1/engine/test_gr_async_scheduler.py
+  - tests/v1/engine/test_gr_admission_queue.py::test_musa_tp2_engine_startup_selects_all_rank_executor
+  - tests/v1/engine/test_gr_multiproc_executor.py
   - tests/constraints/test_multi_catalog_routing_npu.py
   - tests/v1/test_ascend_compat.py
   - tests/contract/test_upstream_patch_contracts.py::test_core_hot_update_utility_contracts

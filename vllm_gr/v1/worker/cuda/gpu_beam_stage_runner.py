@@ -20,6 +20,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 from vllm_gr.config import resolve_candidate_width
+from vllm_gr.config.execution import supports_musa_beam_tp2
 from vllm_gr.config.models import (
     ConstraintMode,
     configured_constraint_mode,
@@ -1262,7 +1263,7 @@ def get_stage_runner(
     if (
         torch.device(worker.device).type not in ("cuda", "musa")
         or not worker.vllm_config.scheduler_config.async_scheduling
-        or parallel.tensor_parallel_size != 1
+        or (parallel.tensor_parallel_size != 1 and not supports_musa_beam_tp2(worker.vllm_config))
         or parallel.pipeline_parallel_size != 1
         or parallel.data_parallel_size != 1
         or getattr(parallel, "decode_context_parallel_size", 1) != 1
@@ -1273,7 +1274,7 @@ def get_stage_runner(
         or cfg.beam_max_decode_steps < m.beam_params.max_tokens
     ):
         raise ValueError(
-            "persistent GR requires CUDA or MUSA with async scheduling, TP/PP/DP=1, FP16/BF16 and matching capacity"
+            "persistent GR requires CUDA or MUSA with async scheduling, a supported parallel configuration, FP16/BF16 and matching capacity"
         )
     backend = getattr(worker, "constraint_backend", None)
     current = current_backend(backend)
