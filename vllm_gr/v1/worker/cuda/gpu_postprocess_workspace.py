@@ -276,7 +276,7 @@ def initialize_beam_postprocess_workspaces(
     if not bool(gr_cfg.beam_worker_decision) or width is None:
         return None
     candidate_width = resolve_candidate_width(gr_cfg)
-    enable_radix_topk = gr_cfg.enable_radix_topk
+    enable_radix_topk = device.type == "cuda" and gr_cfg.enable_radix_topk
 
     context = getattr(runner, "_beam_context", None)
     # The Beam context is created later, on the first admitted batch, with
