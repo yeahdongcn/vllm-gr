@@ -30,6 +30,25 @@ class MUSABeamAttentionImpl(BeamAttentionImpl):
     def _cache_scales(self, layer):
         return layer._k_scale, layer._v_scale
 
+    def _cache_beam_kv(self, pool, key, value, session, metadata) -> None:
+        decode_step_buf = getattr(session.context, "decode_step_buf", None)
+        if decode_step_buf is None or decode_step_buf.device.type != "musa":
+            super()._cache_beam_kv(pool, key, value, session, metadata)
+            return
+
+        from vllm_gr.ops.cuda.beam_kv_cache import cache_unshared_kv_graph
+
+        # The persistent runner advances the device step in eager and graph mode.
+        cache_unshared_kv_graph(
+            pool.unshared_key,
+            pool.unshared_value,
+            key,
+            value,
+            session.slot,
+            decode_step_buf,
+            active_mask=metadata.beam_active_mask,
+        )
+
     def _validate_options(self, *, sliding_window, alibi_slopes, logits_soft_cap, sinks):
         if (
             sliding_window is not None
