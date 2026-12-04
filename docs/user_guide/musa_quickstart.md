@@ -2,8 +2,10 @@
 
 The initial configuration uses one S5000, ModelRunner V1, eager execution,
 asynchronous scheduling, and CUSTOM attention. The validated runtime is
-vLLM 0.32.0 with MUSA 5.2.0 and PyTorch 2.13.0.post1. Install GR into the
-prepared vLLM-MUSA environment with:
+vLLM 0.32.0 with MUSA 5.2.0 and PyTorch 2.13.0.post1. The image used for validation has digest
+`sha256:3bd17e280acd003685a88a337cde333022c713449bfd59a0a7ab6936619fa889`.
+Expose one S5000 to the prepared vLLM-MUSA environment. From the GR checkout,
+install GR using the runtime dependencies provided by the image.
 
 ```bash
 VLLM_GR_TARGET_DEVICE=musa python -m pip install --no-deps .
@@ -11,7 +13,7 @@ VLLM_GR_TARGET_DEVICE=musa python -m pip install --no-deps .
 
 Set `ONEREC_MODEL` to the local directory of
 [OpenOneRec/OneRec-1.7B](https://huggingface.co/OpenOneRec/OneRec-1.7B/tree/cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b).
-Launch the server from this environment:
+Launch the server from this environment. The examples use a local HTTP endpoint and the pinned model snapshot.
 
 ```bash
 export VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_USE_V2_MODEL_RUNNER=0
