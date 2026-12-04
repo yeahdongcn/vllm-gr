@@ -48,7 +48,7 @@ def eligible_head(worker: Any) -> tuple[torch.Tensor, Any] | None:
         return None
     weight = head.weight
     if (
-        not weight.is_cuda
+        weight.device.type != "cuda"
         or not weight.is_contiguous()
         or weight.ndim != 2
         or weight.dtype not in (torch.bfloat16, torch.float16)
