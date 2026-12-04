@@ -10,6 +10,7 @@ from typing import Any
 
 from examples.online_serving.grpc.prepare_model import prepare_model
 from tests.e2e.run_checkpoint_reload import outputs, request, server
+from vllm_gr.config.parser import read_settings
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
 from vllm_gr.constraints.json_compiler import compile_relations_json
@@ -23,7 +24,8 @@ B: set[tuple[int, ...]] = {(0, 10, 126), (0, 11, 127), (1, 10, 127), (1, 11, 126
 def prepare(output: Path) -> tuple[Path, dict[str, Any], Path, Path]:
     from transformers import AutoTokenizer
 
-    model, config = prepare_model(output, context_length=128)
+    model, config_path = prepare_model(output, context_length=128)
+    config = read_settings(config_path)["gr"]
     tokenizer = AutoTokenizer.from_pretrained(model)
     digest = compute_tokenizer_digest(tokenizer)
     compiler = ConstraintTableArtifactCompiler(tokenizer, 128, tokenizer_digest=digest)
@@ -38,6 +40,7 @@ def prepare(output: Path) -> tuple[Path, dict[str, Any], Path, Path]:
         paths.append(path)
     assert A.isdisjoint(B) and default_trie_checker(*paths)
     config.update(
+        beam_batch_sizes=[1, 2, 4],
         constraint_mode="table",
         constraint_table={
             "backend": "cuda",
