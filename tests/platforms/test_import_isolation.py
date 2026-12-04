@@ -133,6 +133,9 @@ assert platform.backend_id == "musa"
 assert isinstance(platform, native_module.MUSAPlatform)
 assert platform.get_gr_worker_cls() == "vllm_gr.v1.worker.musa.worker.MUSAGRWorker"
 assert "vllm_gr.v1.worker.musa" not in sys.modules
+runner_cls = platform.get_prefill_graph_runner_class()
+assert runner_cls.__module__ == "vllm_gr.v1.worker.musa.prefill_graph_runner"
+assert "vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner" not in sys.modules
 """
 
     subprocess.run(

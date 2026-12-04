@@ -101,9 +101,11 @@ compare attention outputs on CUDA.
 
 | File | Responsibility |
 | --- | --- |
-| [V1 Prefill graph runner](../../../vllm_gr/v1/worker/cuda/v1/gpu_prefill_graph_runner.py) | Owns V1 capture buffers, KV bounds and replay gates. |
+| [Shared V1 Prefill graph runner](../../../vllm_gr/v1/worker/gpu_prefill_graph_runner.py) | Owns V1 capture buffers, KV bounds and replay gates for CUDA and MUSA. |
+| [CUDA V1 graph adapter](../../../vllm_gr/v1/worker/cuda/v1/gpu_prefill_graph_runner.py) | Captures on the current CUDA stream with the vendor's graph pool. |
+| [MUSA V1 graph adapter](../../../vllm_gr/v1/worker/musa/prefill_graph_runner.py) | Captures on the current MUSA stream with the vendor's graph pool. |
 | [V2 Prefill graph runner](../../../vllm_gr/v1/worker/cuda/v2/gpu_prefill_graph_runner_v2.py) | Builds the FULL and PIECEWISE plan and selects a descriptor at dispatch. |
-| [V1 capture planner](../../../vllm_gr/v1/worker/cuda/v1/prefill_capture_plan.py) | Filters feasible token buckets and request counts before buffer allocation. |
+| [V1 capture planner](../../../vllm_gr/v1/worker/prefill_capture_plan.py) | Filters feasible token buckets and request counts before buffer allocation. |
 | [Shared Prefill graph utilities](../../../vllm_gr/v1/worker/prefill_graph_common.py) | Resolves bucket limits and KV bounds, allocates buffers and matches live token counts. |
 | [Dense Prefill attention](../../../vllm_gr/v1/attention/backends/beam_attn_gpu.py) | Checks whether attention can use projected KV. |
 
