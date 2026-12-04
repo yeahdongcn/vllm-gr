@@ -240,35 +240,41 @@ class EagerBeamAttention:
             raise ValueError("MUSA Beam decode requires request-major KV rows")
         length = metadata.incremental_suffix_kv_len
         slot = session.slot
-        if metadata.num_reqs == 1 and torch.musa.is_current_stream_capturing():
-            output[:width].copy_(
-                masked_beam_decode(
-                    query[:width],
-                    key_cache,
-                    value_cache,
-                    metadata.prefix_block_table[0],
-                    metadata.prefix_seqlens_kv_device[0],
-                    beam_pool.unshared_key[slot, :width],
-                    beam_pool.unshared_value[slot, :width],
-                    session.context.decode_step_buf + 1,
-                    scale,
-                )
-            )
-            return
+        graph_length = (
+            session.context.decode_step_buf + 1
+            if torch.musa.is_current_stream_capturing()
+            else None
+        )
         # GPUBeamAttentionBatch flattens the request and Beam axes of the KV pool.
         # Each request's rows still attend to its own paged prompt.
         for request in range(metadata.num_reqs):
             rows = slice(request * width, (request + 1) * width)
-            result = eager_beam_decode(
-                query[rows],
-                key_cache,
-                value_cache,
-                metadata.prefix_block_table[request],
-                metadata.prefix_seqlens_kv_cpu[request],
-                beam_pool.unshared_key[slot, rows, :, :length],
-                beam_pool.unshared_value[slot, rows, :, :length],
-                scale,
-            )
+            blocks = metadata.prefix_block_table[request]
+            suffix_key = beam_pool.unshared_key[slot, rows]
+            suffix_value = beam_pool.unshared_value[slot, rows]
+            if graph_length is not None:
+                result = masked_beam_decode(
+                    query[rows],
+                    key_cache,
+                    value_cache,
+                    blocks,
+                    metadata.prefix_seqlens_kv_device[request],
+                    suffix_key,
+                    suffix_value,
+                    graph_length,
+                    scale,
+                )
+            else:
+                result = eager_beam_decode(
+                    query[rows],
+                    key_cache,
+                    value_cache,
+                    blocks,
+                    metadata.prefix_seqlens_kv_cpu[request],
+                    suffix_key[:, :, :length],
+                    suffix_value[:, :, :length],
+                    scale,
+                )
             if metadata.beam_active_mask is not None:
                 result.masked_fill_(~metadata.beam_active_mask[rows, None, None], 0)
             output[rows].copy_(result)
