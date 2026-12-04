@@ -63,9 +63,29 @@ and verifies atomic dispatch. Atomic batches use a shared generation budget.
 | Concurrent catalog HTTP | Two concurrent clients with a single-request Beam bucket |
 | Atomic Beam HTTP | Two prompts in one batch, in both input orders, for full-vocabulary and catalog modes |
 | Decode graph and combined prefill/decode graphs | Validated offline on one S5000 with full-vocabulary Beam, width 8 and execution buckets 1 and 2 |
-| ModelRunner V2 and multi-GPU | Pending |
+| Eager TP2 | Catalog and full-vocabulary Beam with ModelRunner V1 and multiprocessing |
+| TP2 Beam graphs and ModelRunner V2 | Pending |
 
 See [MUSA feature compatibility](feature_compatibility.md#moore-threads-musa) for
 execution limits and validated serving modes.
 
 For table format and catalog preparation, see the [OneRec model guide](../models/onerec.md).
+
+## Eager tensor parallelism
+
+With two visible MUSA devices on one node, add these flags to the eager
+serving command:
+
+```bash
+--tensor-parallel-size 2 --distributed-executor-backend mp --disable-custom-all-reduce
+```
+
+Keep `--enforce-eager` and ModelRunner V1, with Prefill graph capture disabled.
+vLLM uses MCCL for the worker collectives. The GR executor waits for both
+workers to finish each Beam stage and to release state after cancellation.
+
+On OneRec-1.7B, width-2 catalog results matched the CPU FP32 reference in both
+atomic prompt orders. In six width-2 full-vocabulary prompts, TP2 matched all
+six CPU FP32 top results and four complete top-two rankings. In the other two,
+the TP2 BF16 logits tied at the candidate cutoff and the lower token ID won.
+Single and atomic batches agreed within each TP setting.
