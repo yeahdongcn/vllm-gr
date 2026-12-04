@@ -1,20 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
-from vllm.v1.worker.workspace import init_workspace_manager
-from vllm_musa.native_arch import check_device_arch
 from vllm_musa.worker import MTGPUWorker
 
-from ..cuda.worker import CudaGRWorker
+from ..cuda.numpy_staging import install_numpy_staging
+from ..gpu_worker_mixin import GRGPUWorkerMixin
 
 
-class MUSAGRWorker(CudaGRWorker, MTGPUWorker):
-    """Select the GR model runner through the vLLM-MUSA worker."""
+class MUSAGRWorker(GRGPUWorkerMixin, MTGPUWorker):
+    """Run native MUSA device setup with the GR model runner."""
 
-    gr_device_type = "musa"
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._install_gr_platform()
 
-    def _check_device_arch(self) -> None:
-        check_device_arch(self.device)
+    def init_device(self) -> None:
+        install_numpy_staging()
+        super().init_device()
 
-    def init_gr_workspace(self, num_ubatches: int) -> None:
-        init_workspace_manager(self.device, num_ubatches)
+    def _make_model_runner(self):
+        return self.get_model_runner_cls()(self.vllm_config, self.device)
