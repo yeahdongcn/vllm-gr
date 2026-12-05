@@ -205,12 +205,12 @@ def test_musa_beam_enables_worker_decision_by_default() -> None:
 
             beam = {"beam_width": [4] * 3, "candidate_width": [4] * 3}
             with patch("vllm_gr.platforms.get_current_gr_platform", return_value=MUSAPlatform()):
-                automatic = prepared_engine_args(gr=beam)
-                explicit = prepared_engine_args(gr={**beam, "worker_decision": False})
+                automatic = prepared_engine_args(model=".", gr=beam)
+                explicit = prepared_engine_args(model=".", gr={**beam, "worker_decision": False})
                 assert GRConfig.from_vllm_config(automatic).beam_worker_decision is True
                 assert GRConfig.from_vllm_config(explicit).beam_worker_decision is False
 
-            native_args = EngineArgs()
+            native_args = EngineArgs(model=".")
             host = config_host()
             with patch.object(arg_utils, "origin_create_engine_config", return_value=host) as create:
                 assert arg_utils.create_engine_config(native_args) is host
