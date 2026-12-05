@@ -1143,6 +1143,7 @@ def test_prefill_runner_init_propagates_allocation_failure(
         BeamPrefillGraphRunner(MockModelRunner(), buckets=[512])
 
 
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("rank", [0, 1])  # type: ignore[misc]
 def test_tp2_prefill_runner_allocation_failure_reaches_both_ranks(
     monkeypatch: pytest.MonkeyPatch, rank: int
@@ -1188,6 +1189,7 @@ def test_tp2_prefill_runner_allocation_failure_reaches_both_ranks(
     assert not getattr(runner, "_prefill_graphs_captured", False)
 
 
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize("failure_rank", [0, 1])  # type: ignore[misc]
 def test_tp2_prefill_shape_preparation_failure_prevents_model_forward(
     monkeypatch: pytest.MonkeyPatch, failure_rank: int
@@ -1241,6 +1243,7 @@ def test_tp2_prefill_shape_preparation_failure_prevents_model_forward(
     assert stages[-1] == "Prefill capture inputs"
 
 
+@pytest.mark.l2  # type: ignore[misc]
 def test_tp2_prefill_publishes_only_shapes_captured_on_both_ranks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
