@@ -273,8 +273,6 @@ def _install_gr_prompt_cache_guard(scheduler: Any) -> None:
 
 def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionState:
     """Validate admission without mutating session, owner or capacity state."""
-    if not scheduler.scheduler_config.async_scheduling:
-        raise RuntimeError("beam_search requires vLLM async_scheduling")
     try:
         config = getattr(scheduler, "vllm_config", None)
         validate_gr_request(
@@ -283,6 +281,8 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
         if config is not None:
             validate_gr_execution_config(config)
             validate_gr_device_config(config, request)
+        elif not scheduler.scheduler_config.async_scheduling:
+            raise ValueError("beam_search requires vLLM async_scheduling without runtime config")
     except ValueError as error:
         raise GRAdmissionError(str(error)) from error
     session_id = request.batch_id
