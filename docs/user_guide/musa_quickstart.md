@@ -64,7 +64,8 @@ and verifies atomic dispatch. Atomic batches use a shared generation budget.
 | Atomic Beam HTTP | Two prompts in one batch, in both input orders, for full-vocabulary and catalog modes |
 | Decode graph and combined prefill/decode graphs | Validated offline on one S5000 with full-vocabulary Beam, width 8 and execution buckets 1 and 2 |
 | Eager TP2 | Catalog and full-vocabulary Beam with ModelRunner V1 and multiprocessing |
-| TP2 Beam graphs and ModelRunner V2 | Pending |
+| TP2 Beam graphs | Experimental for full-vocabulary Beam with ModelRunner V1 |
+| ModelRunner V2 | Pending in this stack |
 
 See [MUSA feature compatibility](feature_compatibility.md#moore-threads-musa) for
 execution limits and validated serving modes.
@@ -89,3 +90,16 @@ atomic prompt orders. In six width-2 full-vocabulary prompts, TP2 matched all
 six CPU FP32 top results and four complete top-two rankings. In the other two,
 the TP2 BF16 logits tied at the candidate cutoff and the lower token ID won.
 Single and atomic batches agreed within each TP setting.
+
+### Experimental TP2 Beam graphs
+
+On the same single-node TP2 setup, drop `--enforce-eager` and pass
+`--gr.beam_graph_enabled true` for Decode graph capture. For combined Prefill
+and Decode graphs, also set `--gr.prefill_graph_enabled true`. The full-vocabulary
+OneRec-1.7B width-2 smoke uses `--gr.prefill_token_buckets '[16,32]'` and
+`--gr.prefill_kv_bound 128`.
+
+Both ranks agree before replay. If their replay plans differ, both use eager.
+In the width-2 smoke, combined graphs preserved the eager ranking. Decode-only
+graphs reversed the order of the same two SIDs on one prompt after the BF16
+logits changed. TP2 graph coverage currently uses full-vocabulary Beam.
