@@ -4,7 +4,7 @@
 
 from typing import Any
 
-from vllm_gr.config.models import GRConfig, deployment_for
+from vllm_gr.config.models import GRConfig
 
 
 def require_beam_config(config: object) -> None:
@@ -22,7 +22,6 @@ def supports_musa_beam_tp2(config: Any) -> bool:
     """Match the local eager TP2 executor and worker contract."""
     parallel = getattr(config, "parallel_config", None)
     device = getattr(config, "device_config", None)
-    model = getattr(config, "model_config", None)
     return (
         getattr(device, "device_type", None) == "musa"
         and parallel is not None
@@ -30,9 +29,7 @@ def supports_musa_beam_tp2(config: Any) -> bool:
         and parallel.distributed_executor_backend == "mp"
         and parallel.nnodes == 1
         and parallel.disable_custom_all_reduce
-        and getattr(model, "enforce_eager", False)
         and not getattr(config, "use_v2_model_runner", False)
-        and not deployment_for(config).prefill_graph_enabled
     )
 
 
@@ -48,7 +45,7 @@ def validate_gr_execution_runtime(config: Any) -> None:
     if getattr(parallel, "tensor_parallel_size", 1) != 1 and not supports_musa_beam_tp2(config):
         raise ValueError(
             "Asynchronous scheduling requires TP=1 or single-node MUSA TP=2 with "
-            "ModelRunner V1, eager execution, mp, disabled Prefill graph and disabled custom all-reduce"
+            "ModelRunner V1, mp, and disabled custom all-reduce"
         )
     for name in (
         "pipeline_parallel_size",

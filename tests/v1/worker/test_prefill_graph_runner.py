@@ -741,6 +741,26 @@ def test_gpu_multi_request_replay_refreshes_request_local_buffers() -> None:
     assert torch.equal(buf.seq_lens_buf[:4], live_seq_lens)
     assert torch.equal(buf.block_table_buf, live_block_table)
 
+    votes: list[tuple[object, ...]] = []
+
+    def reject_replay(plan: tuple[object, ...]) -> bool:
+        votes.append(plan)
+        return False
+
+    assert (
+        graph_runner.execute_model_prefill(
+            bucket=16,
+            input_ids=input_ids,
+            positions=positions,
+            slot_mapping=live_slots,
+            num_scheduled_tokens=token_counts,
+            agree_replay=reject_replay,
+        )
+        is None
+    )
+    assert votes == [(16, 4, (3, 4, 2, 5))]
+    assert replayed == [True]
+
     runner.input_batch.req_id_to_index = {
         "r0": 1,
         "r1": 0,

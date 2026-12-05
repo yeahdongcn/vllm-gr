@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -376,6 +377,14 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
         buf = self.buffers.get(bucket)
         return buf is not None and buf.has_captured_graph(num_reqs)
 
+    def captured_shapes(self) -> list[list[int]]:
+        return sorted(
+            [num_reqs, bucket]
+            for bucket, buffer in self.buffers.items()
+            for num_reqs in buffer.captured_graphs
+            if buffer.has_captured_graph(num_reqs)
+        )
+
     def _kv_capture_bound(self, bucket: int) -> int:
         """KV bound baked into this bucket's graph.
 
@@ -457,6 +466,8 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
         positions: torch.Tensor | None,
         slot_mapping: torch.Tensor | None,
         num_scheduled_tokens: list[int] | dict[Any, int],
+        *,
+        agree_replay: Callable[[tuple[object, ...]], bool] | None = None,
     ) -> torch.Tensor | None:
         """Populates static device buffers, replays captured CUDA Graph for num_reqs, and returns output."""
         token_counts = (
@@ -613,6 +624,9 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
 
         # Replay the captured graph for num_reqs.
         graph = buf.captured_graphs[num_reqs]
+        if agree_replay is not None and not agree_replay((bucket, num_reqs, tuple(token_counts))):
+            self.last_replay_reason = "tp_graph_plan_mismatch"
+            return None
         graph.replay()
         self.last_replay_reason = "replay"
 

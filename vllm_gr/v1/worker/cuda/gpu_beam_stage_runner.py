@@ -1619,6 +1619,8 @@ def execute_cuda_stage(
 
 def _stage_graph_status(worker: Any) -> dict[str, Any]:
     graph = getattr(worker, "_beam_decode_graph", None)
+    prefill = getattr(worker, "_prefill_graph_runner", None)
+    prefill_shapes = getattr(prefill, "captured_shapes", None)
     runtime = getattr(worker, "_gr_v2_runtime", None)
     failures = (
         getattr(runtime, "startup_failures", None)
@@ -1627,5 +1629,6 @@ def _stage_graph_status(worker: Any) -> dict[str, Any]:
     )
     return {
         "captured": graph.captured_shapes() if graph is not None else [],
+        "prefill_captured": prefill_shapes() if prefill_shapes is not None else [],
         "fallback": {str(batch): "capture_unsupported" for batch in (failures or {})},
     }

@@ -219,7 +219,7 @@ class BeamDecodeGraph:
             self.capturing = False
             set_cudagraph_capturing_enabled(False)
 
-    def replay(self) -> torch.Tensor:
+    def prepare_replay(self) -> None:
         binding = self._bindings.get(self.signature)
         if binding is None:
             raise RuntimeError("Beam graph miss for the exact batch signature")
@@ -227,6 +227,9 @@ class BeamDecodeGraph:
         self._check_context()
         if not self.ready:
             raise RuntimeError("Beam graph replay requires successful startup capture")
+
+    def replay(self) -> torch.Tensor:
+        self.prepare_replay()
         entry = self.wrapper.concrete_cudagraph_entries[self.descriptor]
         assert entry.cudagraph is not None
         entry.cudagraph.replay()

@@ -4,17 +4,25 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import wraps
 
 import torch
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+    override_forward_context,
+)
 from vllm.logger import init_logger
 
 from vllm_gr.platforms import get_current_gr_platform
-from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
+from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind
 from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
     BeamExecutionContractError,
 )
+from vllm_gr.v1.worker.cuda.tp_graph import agree_tp_graph, use_musa_tp_graph_agreement
 from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import try_prepare_gr_prefill_inputs
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
@@ -512,38 +520,74 @@ def make_patched_model_forward_gpu(_orig_model_forward):
     def patched_model_forward(self, input_ids=None, positions=None, *args, **kwargs):
         scheduler_output = getattr(self, "_current_scheduler_output", None)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, None)
+        if (
+            not gr_stages
+            or not any(metadata.kind == GRStageKind.PREFILL for metadata in gr_stages.values())
+            or not use_musa_tp_graph_agreement(self, is_prefill_graph_enabled(self))
+        ):
+            return forward(self, input_ids, positions, args, kwargs, scheduler_output, gr_stages)
+
+        voted = False
+
+        def agree(plan, *, error=None):
+            nonlocal voted
+            voted = True
+            return agree_tp_graph("Prefill", plan, error=error)
+
+        try:
+            return forward(
+                self, input_ids, positions, args, kwargs, scheduler_output, gr_stages, agree
+            )
+        except Exception as exc:
+            if not voted:
+                agree(None, error=exc)
+            raise
+
+    def forward(self, input_ids, positions, args, kwargs, scheduler_output, gr_stages, agree=None):
+        def fallback(*, already_voted=False):
+            if agree is not None and not already_voted:
+                agree(None)
+            if agree is None or not is_forward_context_available():
+                return _orig_model_forward(
+                    self, input_ids=input_ids, positions=positions, *args, **kwargs
+                )
+            # The upstream dispatcher can also select a native graph. Keep
+            # both ranks in eager after rejecting the GR replay plan.
+            context = replace(get_forward_context(), cudagraph_runtime_mode=CUDAGraphMode.NONE)
+            with override_forward_context(context):
+                return _orig_model_forward(
+                    self, input_ids=input_ids, positions=positions, *args, **kwargs
+                )
+
+        voted = False
+
+        def agree_replay(plan):
+            nonlocal voted
+            voted = True
+            return agree(plan)
+
         batch_view = None
         if gr_stages:
             # Decode uses its independent startup graph. A Batch Session has
             # exactly one stage descriptor whose request_ids define the
             # immutable logical order for this Prefill dispatch.
             if len(gr_stages) != 1:
-                return _orig_model_forward(
-                    self, input_ids=input_ids, positions=positions, *args, **kwargs
-                )
+                return fallback()
             try:
                 batch_view = BeamBatchExecutionView.from_stage_metadata(
                     next(iter(gr_stages.values()))
                 )
             except BeamExecutionContractError:
                 logger.debug("Prefill CUDA graph fallback: invalid_batch_contract")
-                return _orig_model_forward(
-                    self, input_ids=input_ids, positions=positions, *args, **kwargs
-                )
+                return fallback()
             if batch_view.kind != "prefill":
-                return _orig_model_forward(
-                    self, input_ids=input_ids, positions=positions, *args, **kwargs
-                )
+                return fallback()
             if getattr(self.model_config, "enforce_eager", False):
                 logger.debug("Prefill CUDA graph fallback: enforce_eager")
-                return _orig_model_forward(
-                    self, input_ids=input_ids, positions=positions, *args, **kwargs
-                )
+                return fallback()
             if is_prefill_graph_enabled(self) and not hasattr(self, "_prefill_graph_runner"):
                 logger.debug("Prefill CUDA graph fallback: runner_not_initialized")
-                return _orig_model_forward(
-                    self, input_ids=input_ids, positions=positions, *args, **kwargs
-                )
+                return fallback()
         if scheduler_output is not None:
             if (
                 is_prefill_graph_enabled(self)
@@ -563,16 +607,12 @@ def make_patched_model_forward_gpu(_orig_model_forward):
                         logger.debug(
                             "Prefill CUDA graph fallback: batch_session_missing_request_ids"
                         )
-                        return _orig_model_forward(
-                            self, input_ids=input_ids, positions=positions, *args, **kwargs
-                        )
+                        return fallback()
                     try:
                         batch_view.validate_request_order(tuple(raw_scheduled_tokens))
                     except BeamExecutionContractError:
                         logger.debug("Prefill CUDA graph fallback: batch_session_request_order")
-                        return _orig_model_forward(
-                            self, input_ids=input_ids, positions=positions, *args, **kwargs
-                        )
+                        return fallback()
                 num_reqs = (
                     batch_view.batch_size if batch_view is not None else len(raw_scheduled_tokens)
                 )
@@ -620,12 +660,14 @@ def make_patched_model_forward_gpu(_orig_model_forward):
                                     slot_mapping = blk_table.slot_mapping.gpu
                             except Exception as e:
                                 logger.warning("Could not get slot_mapping: %r", e)
+                        agreement = {"agree_replay": agree_replay} if agree is not None else {}
                         output_buf = p_runner.execute_model_prefill(
                             bucket=bucket,
                             input_ids=input_ids,
                             positions=positions,
                             slot_mapping=slot_mapping,
                             num_scheduled_tokens=raw_scheduled_tokens,
+                            **agreement,
                         )
 
                         if output_buf is not None:
@@ -656,7 +698,7 @@ def make_patched_model_forward_gpu(_orig_model_forward):
                         bucket,
                         reason,
                     )
-        return _orig_model_forward(self, input_ids=input_ids, positions=positions, *args, **kwargs)
+        return fallback(already_voted=voted)
 
     setattr(patched_model_forward, _WORKER_MODEL_FORWARD_PATCH_MARKER, True)
     return patched_model_forward
