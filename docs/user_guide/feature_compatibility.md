@@ -54,7 +54,9 @@ Close scores can change Beam ranking across execution modes. Offline V1
 Beam smoke-tested two disjoint v2 tries with per-prompt routing, including
 reversed two-prompt batches. Eager and Decode graph both passed at width 4
 with startup `candidate_width` schedules `[4, 4, 4]` and `[4, 2, 1]`.
-Multi-Trie HTTP routing and checkpoint updates need S5000 validation. The
+The OpenAI-compatible completions route also passed mixed-trie atomic
+batches and concurrent clients in eager and Decode graph modes with
+`candidate_width=[4,2,1]`. Checkpoint updates need S5000 validation. The
 [MUSA roadmap](https://github.com/vllm-project/vllm-gr/issues/894) tracks
 separate changes for ModelRunner V2, distributed Beam, and synchronous scheduling.
 
