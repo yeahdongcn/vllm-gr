@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -175,6 +176,48 @@ def test_cuda_beam_enables_worker_decision_by_default(tmp_path: Path) -> None:
 
     config = GRConfig.from_vllm_config(result)
     assert config.beam_worker_decision is True
+
+
+def test_musa_beam_enables_worker_decision_by_default() -> None:
+    from tests.helpers.vllm_subprocess import run_vllm_script
+
+    run_vllm_script(
+        dedent("""
+            import sys
+            from types import ModuleType
+            from unittest.mock import patch
+
+            from vllm.engine.arg_utils import EngineArgs
+
+            from tests.helpers.gr_config import config_host, prepared_engine_args
+            from tests.helpers.native_platform import native_platform
+            from vllm_gr.config import GRConfig
+            from vllm_gr.engine import arg_utils
+
+            vendor = ModuleType("vllm_musa.platform")
+            native = native_platform("OOT", "musa")
+            vendor.MUSAPlatform = type(
+                "MUSAPlatformBase", (type(native),),
+                {"__module__": vendor.__name__, "device_type": "musa"},
+            )
+            with patch.dict(sys.modules, {vendor.__name__: vendor}):
+                from vllm_gr.platforms.musa.platform import MUSAPlatform
+
+            beam = {"beam_width": [4] * 3, "candidate_width": [4] * 3}
+            with patch("vllm_gr.platforms.get_current_gr_platform", return_value=MUSAPlatform()):
+                automatic = prepared_engine_args(gr=beam)
+                explicit = prepared_engine_args(gr={**beam, "worker_decision": False})
+                assert GRConfig.from_vllm_config(automatic).beam_worker_decision is True
+                assert GRConfig.from_vllm_config(explicit).beam_worker_decision is False
+
+            native_args = EngineArgs()
+            host = config_host()
+            with patch.object(arg_utils, "origin_create_engine_config", return_value=host) as create:
+                assert arg_utils.create_engine_config(native_args) is host
+                create.assert_called_once_with(native_args, None, False)
+            assert not host.additional_config
+            """)
+    )
 
 
 @pytest.mark.parametrize("platform", ["cpu", "cuda", "npu"])  # type: ignore[misc]

@@ -158,8 +158,9 @@ def test_negative_tokens_rejected_before_preprocessing(core, monkeypatch, via_so
     complete(core, "valid-after-negative")
 
 
+@pytest.mark.parametrize("device_type", ["cuda", "musa"])
 @pytest.mark.parametrize("counts", [[1], [2, 2], [1, 2], [], [0]])
-def test_engine_startup_publishes_live_trie_count(counts, monkeypatch):
+def test_engine_startup_publishes_live_trie_count(counts, device_type, monkeypatch):
     from vllm_gr.v1.engine.core import loaded_constraint_trie_count
 
     # This test isolates table-capacity publication after the startup gate.
@@ -167,14 +168,19 @@ def test_engine_startup_publishes_live_trie_count(counts, monkeypatch):
     monkeypatch.setattr(
         "vllm_gr.v1.engine.worker_readiness.verify_engine_backend_readiness", readiness_gate
     )
-    engine = SimpleNamespace()
+    engine = SimpleNamespace(step=Mock(), step_with_batch_queue=Mock())
+    batch_queue: deque[Any] = deque(maxlen=2)
 
     def original(self):
         self.vllm_config = SimpleNamespace(
             additional_config={
                 "vllm_gr": {"gr": {"beam_width": [4] * 3, "candidate_width": [4] * 3}}
-            }
+            },
+            device_config=SimpleNamespace(device_type=device_type),
         )
+        self.step_fn = self.step_with_batch_queue
+        self.batch_queue = batch_queue
+        self.batch_queue_size = batch_queue.maxlen
         self.scheduler = SimpleNamespace()
         self.model_executor = SimpleNamespace(collective_rpc=Mock(return_value=counts))
 
@@ -188,6 +194,14 @@ def test_engine_startup_publishes_live_trie_count(counts, monkeypatch):
         initialize(engine)
         assert engine._gr_trie_count == engine.scheduler._gr_trie_count == counts[0]
         engine.model_executor.collective_rpc.assert_called_once_with(loaded_constraint_trie_count)
+        if device_type == "musa":
+            assert engine.step_fn is engine.step
+            assert engine.batch_queue is None
+            assert engine.batch_queue_size == 1
+        else:
+            assert engine.step_fn is engine.step_with_batch_queue
+            assert engine.batch_queue is batch_queue
+            assert engine.batch_queue_size == batch_queue.maxlen
     readiness_gate.assert_called_once_with(engine)
 
 
