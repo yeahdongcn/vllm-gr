@@ -18,37 +18,17 @@ from vllm.v1.worker.gpu_worker import Worker, init_worker_distributed_environmen
 from vllm.v1.worker.utils import request_memory
 from vllm.v1.worker.workspace import init_workspace_manager
 
-from vllm_gr.v1.worker.gr_context import get_beam_graph_runtime_stats
-from vllm_gr.v1.worker.gr_gc import freeze_gc_after_warmup
-from vllm_gr.v1.worker.hot_update import reload_trie
+from vllm_gr.v1.worker.gpu_worker_mixin import GRGPUWorkerMixin
 
 logger = init_logger(__name__)
 
 
-class CudaGRWorker(Worker):
+class CudaGRWorker(GRGPUWorkerMixin, Worker):
     gr_device_type = "cuda"
-    get_gr_beam_graph_runtime_stats = get_beam_graph_runtime_stats
-    gr_freeze_gc_after_warmup = freeze_gc_after_warmup
-    reload_trie = reload_trie
 
     def __init__(self, *args, **kwargs):
-        from vllm_gr.platforms import install_gr_platform_on_worker
-
         super().__init__(*args, **kwargs)
-        # worker_cls proved this process runs a GR engine: take the platform
-        # slot so vLLM's native attention seam consults the GR platform, and
-        # carry this engine's Beam intent in the native backend field before
-        # any runner is built. Same hook and placement as AscendGRWorker.
-        install_gr_platform_on_worker(self.vllm_config)
-
-    def get_model_runner_cls(self):
-        if self.use_v2_model_runner:
-            from .v2.model_runner import CudaGRModelRunnerV2
-
-            return CudaGRModelRunnerV2
-        from .v1.model_runner import CudaGRModelRunnerV1
-
-        return CudaGRModelRunnerV1
+        self._install_gr_platform()
 
     def init_gr_workspace(self, num_ubatches: int) -> None:
         from vllm.v1.worker.gpu_worker import _num_workspace_lanes
@@ -58,9 +38,6 @@ class CudaGRWorker(Worker):
             num_ubatches,
             _num_workspace_lanes(self.vllm_config, self.use_v2_model_runner),
         )
-
-    def _check_device_arch(self) -> None:
-        """Validate the selected device for vendor-specific builds."""
 
     @instrument(span_name="Init device")
     def init_device(self):
@@ -130,7 +107,6 @@ class CudaGRWorker(Worker):
             )
             self.device = torch.device(self.gr_device_type, visible_device_index)
             torch.accelerator.set_device_index(self.device)
-            self._check_device_arch()
 
             current_platform.check_if_supports_dtype(self.model_config.dtype)
 
