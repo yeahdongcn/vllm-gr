@@ -49,6 +49,10 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
         target-device: ["cpu", "cuda", "npu", "musa"]
+        exclude:
+          # MUSA requires NumPy 1.x, which supports Python through 3.12.
+          - python-version: "3.13"
+            target-device: "musa"
 
     steps:
       - uses: actions/checkout@v4
