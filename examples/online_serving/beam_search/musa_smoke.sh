@@ -106,6 +106,11 @@ artifact_digest, tokenizer_digest = build_single_trie_artifact(model, catalog, a
     "digests": {"artifact": artifact_digest, "tokenizer": tokenizer_digest},
 }))
 PYTHON
+    if [[ -n ${ONEREC_SMOKE_ARTIFACTS:-} ]]; then
+        # The catalog writer uses a private temporary file. Make the fixed
+        # smoke fixture readable to the host-side artifact uploader.
+        chmod 0644 -- "$workdir/constraint-table"
+    fi
     table=$(cat "$workdir/constraint-config.json")
     beam_args=(--gr.beam_width '[2,2,2]' --gr.candidate_width '[2,2,2]'
         --gr.max_decode_steps 3 --gr.constraint_mode table --gr.constraint_table "$table")
