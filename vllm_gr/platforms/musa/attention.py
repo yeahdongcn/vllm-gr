@@ -320,23 +320,35 @@ class EagerBeamAttention:
         blocks = getattr(attn_metadata, "block_table_tensor", None)
         if blocks is None:
             blocks = attn_metadata.block_table
-        if torch.musa.is_current_stream_capturing():
-            from flash_attn_interface import flash_attn_varlen_func
-
-            flash_attn_varlen_func(
-                q=query,
-                k=key_cache,
-                v=value_cache,
-                out=output,
-                cu_seqlens_q=attn_metadata.query_start_loc,
-                max_seqlen_q=attn_metadata.max_query_len,
-                seqused_k=attn_metadata.seq_lens,
-                max_seqlen_k=attn_metadata.max_seq_len,
-                block_table=blocks,
-                softmax_scale=scale,
-                causal=attn_metadata.causal,
-            )
-            return
+        capturing = torch.musa.is_current_stream_capturing()
+        # Use the same attention provider during eager Prefill and graph capture.
+        # Keep the eager reference for mixed KV dtypes and installs without MATE.
+        if capturing or (
+            query.dtype in (torch.float16, torch.bfloat16)
+            and key_cache.dtype == value_cache.dtype == output.dtype == query.dtype
+            and 0 < query.shape[-1] <= 256
+            and query.shape[-1] % 8 == 0
+        ):
+            try:
+                from flash_attn_interface import flash_attn_varlen_func
+            except ModuleNotFoundError as exc:
+                if capturing or exc.name != "flash_attn_interface":
+                    raise
+            else:
+                flash_attn_varlen_func(
+                    q=query,
+                    k=key_cache,
+                    v=value_cache,
+                    out=output,
+                    cu_seqlens_q=attn_metadata.query_start_loc,
+                    max_seqlen_q=attn_metadata.max_query_len,
+                    seqused_k=attn_metadata.seq_lens,
+                    max_seqlen_k=attn_metadata.max_seq_len,
+                    block_table=blocks,
+                    softmax_scale=scale,
+                    causal=attn_metadata.causal,
+                )
+                return
         offsets = attn_metadata.query_start_loc.tolist()
         lengths = attn_metadata.seq_lens.tolist()
         for row, length in enumerate(lengths):
