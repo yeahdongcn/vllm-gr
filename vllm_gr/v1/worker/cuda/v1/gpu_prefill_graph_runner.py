@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Any
 
 import torch
@@ -11,6 +13,11 @@ from vllm.logger import init_logger
 
 from vllm_gr.utils.npu_adapter import is_cuda_available
 from vllm_gr.v1.forward_context import fresh_prefill_capture
+from vllm_gr.v1.worker.cuda.tp_graph import (
+    agree_tp_graph,
+    tp_graph_preflight,
+    use_musa_tp_graph_agreement,
+)
 from vllm_gr.v1.worker.cuda.v1.prefill_capture_plan import plan_prefill_capture
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 from vllm_gr.v1.worker.prefill_graph_common import (
@@ -105,263 +112,326 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
 
     def capture_graphs(self, runner: Any) -> None:
         """Capture configured request-count CUDA graphs for each prefill bucket."""
-        if not is_prefill_graph_enabled(runner):
-            logger.info(
-                "Prefill CUDA Graph capture is disabled by gr.prefill_graph_enabled.",
-            )
-            return
-
-        musa = torch.device(self.device).type == "musa"
-        if not musa and not is_cuda_available():
-            logger.info("CUDA not available; skipping CUDA graph capture for prefill.")
-            return
-
-        from tqdm import tqdm
-        from vllm.config import CUDAGraphMode
-        from vllm.distributed.device_communicators.pynccl_allocator import (
-            set_graph_pool_id,
-        )
-        from vllm.forward_context import set_forward_context
-
-        from vllm_gr.platforms import get_vendor_platform
-
-        custom_total_buckets = self.gr_settings.prefill_token_buckets is not None
-        max_context_len = get_max_context_len(runner)
-        capture_num_reqs = tuple(
-            sorted({n for counts in self.capture_plan.values() for n in counts})
-        )
-
-        logger.info(
-            "Beginning Prefill CUDA graph capture for buckets: %s (batch sizes: %s)",
-            self.buckets,
-            capture_num_reqs,
-        )
-
-        # vLLM caches the global graph pool per platform class; the GR Worker
-        # has put the GR platform in the slot, so read the vendor's pool to
-        # stay shared with vLLM's own graphs.
-        vendor_platform = get_vendor_platform()
-        pool = vendor_platform.get_global_graph_pool()
-        if pool is not None:
-            set_graph_pool_id(pool)
-        else:
-            set_graph_pool_id(vendor_platform.graph_pool_handle())
-
-        sorted_buckets = sorted(self.buckets, reverse=True)
-
-        for bucket in tqdm(sorted_buckets, desc="Capturing Prefill CUDA graphs (FULL)"):
-            buf = self.buffers[bucket]
-
-            # Adjust positions_buf shape for mrope / xdrope if needed
-            if getattr(runner, "uses_mrope", False):
-                buf.positions_buf = torch.zeros(
-                    (3, bucket), dtype=torch.int64, device=runner.device
+        coordinate_tp = use_musa_tp_graph_agreement(runner, True)
+        enabled = False
+        plan = None
+        error = None
+        try:
+            enabled = is_prefill_graph_enabled(runner)
+            musa = torch.device(self.device).type == "musa" if enabled else False
+            eligible = enabled and (musa or is_cuda_available())
+            if eligible:
+                custom_total_buckets = self.gr_settings.prefill_token_buckets is not None
+                max_context_len = get_max_context_len(runner)
+                capture_buckets = tuple(
+                    (bucket, self.capture_plan[bucket])
+                    for bucket in sorted(self.buckets, reverse=True)
                 )
-                buf.positions_buf[:] = torch.arange(bucket, dtype=torch.int64, device=runner.device)
-            elif getattr(runner, "uses_xdrope_dim", 0) > 0:
-                buf.positions_buf = torch.zeros(
-                    (2, bucket), dtype=torch.int64, device=runner.device
-                )
-                buf.positions_buf[:] = torch.arange(bucket, dtype=torch.int64, device=runner.device)
+                plan = (capture_buckets, custom_total_buckets, max_context_len, musa)
+        except Exception as exc:
+            if not coordinate_tp:
+                raise
+            error = exc
+        if coordinate_tp and not agree_tp_graph("Prefill capture plan", (plan,), error=error):
+            raise RuntimeError("GR Prefill startup capture plan differs across TP ranks")
+
+        if plan is None:
+            if enabled:
+                logger.info("CUDA not available; skipping CUDA graph capture for prefill.")
             else:
-                buf.positions_buf = torch.arange(bucket, dtype=torch.int64, device=runner.device)
+                logger.info("Prefill CUDA Graph capture is disabled by gr.prefill_graph_enabled.")
+            return
 
-            buf.input_ids_buf.fill_(buf.pad_token_id)
-            buf.slot_mapping_buf.fill_(-1)
-            slot_mappings_by_group = {0: buf.slot_mapping_buf}
-            # Per-layer mapping for vllm's unified KV-cache update op. Point
-            # every attention layer at the static buffer: the graph bakes the
-            # pointer and execute_model_prefill() refreshes the contents
-            # before each replay. Without this the op silently skips KV
-            # writes and replays read an empty KV cache.
-            slot_mappings_by_layer: dict[str, torch.Tensor] = {}
-            kv_cache_config = getattr(runner, "kv_cache_config", None)
-            if kv_cache_config is not None and len(kv_cache_config.kv_cache_groups) > 0:
-                for layer_name in kv_cache_config.kv_cache_groups[0].layer_names:
-                    slot_mappings_by_layer[layer_name] = buf.slot_mapping_buf
+        with tp_graph_preflight(coordinate_tp, "Prefill capture setup", ()):
+            from tqdm import tqdm
+            from vllm.config import CUDAGraphMode
+            from vllm.distributed.device_communicators.pynccl_allocator import (
+                set_graph_pool_id,
+            )
+            from vllm.forward_context import set_forward_context
 
-            for num_reqs in self.capture_plan[bucket]:
+            from vllm_gr.platforms import get_vendor_platform
+
+            capture_buckets, custom_total_buckets, max_context_len, musa = plan
+            capture_num_reqs = tuple(sorted({n for _, counts in capture_buckets for n in counts}))
+            logger.info(
+                "Beginning Prefill CUDA graph capture for buckets: %s (batch sizes: %s)",
+                self.buckets,
+                capture_num_reqs,
+            )
+
+            # Share vLLM's vendor graph pool, even while GR owns the platform slot.
+            vendor_platform = get_vendor_platform()
+            pool = vendor_platform.get_global_graph_pool()
+            set_graph_pool_id(pool if pool is not None else vendor_platform.graph_pool_handle())
+            accelerator: Any = getattr(torch, "musa") if musa else torch.cuda
+            buckets = tqdm(capture_buckets, desc="Capturing Prefill CUDA graphs (FULL)")
+
+        for bucket, capture_counts in buckets:
+            with tp_graph_preflight(coordinate_tp, "Prefill capture bucket", (bucket,)):
+                buf = self.buffers[bucket]
+
+                # Adjust positions_buf shape for mrope / xdrope if needed
+                if getattr(runner, "uses_mrope", False):
+                    buf.positions_buf = torch.zeros(
+                        (3, bucket), dtype=torch.int64, device=runner.device
+                    )
+                    buf.positions_buf[:] = torch.arange(
+                        bucket, dtype=torch.int64, device=runner.device
+                    )
+                elif getattr(runner, "uses_xdrope_dim", 0) > 0:
+                    buf.positions_buf = torch.zeros(
+                        (2, bucket), dtype=torch.int64, device=runner.device
+                    )
+                    buf.positions_buf[:] = torch.arange(
+                        bucket, dtype=torch.int64, device=runner.device
+                    )
+                else:
+                    buf.positions_buf = torch.arange(
+                        bucket, dtype=torch.int64, device=runner.device
+                    )
+
+                buf.input_ids_buf.fill_(buf.pad_token_id)
+                buf.slot_mapping_buf.fill_(-1)
+                slot_mappings_by_group = {0: buf.slot_mapping_buf}
+                # Per-layer mapping for vllm's unified KV-cache update op. Point
+                # every attention layer at the static buffer: the graph bakes the
+                # pointer and execute_model_prefill() refreshes the contents
+                # before each replay. Without this the op silently skips KV
+                # writes and replays read an empty KV cache.
+                slot_mappings_by_layer: dict[str, torch.Tensor] = {}
+                kv_cache_config = getattr(runner, "kv_cache_config", None)
+                if kv_cache_config is not None and len(kv_cache_config.kv_cache_groups) > 0:
+                    for layer_name in kv_cache_config.kv_cache_groups[0].layer_names:
+                        slot_mappings_by_layer[layer_name] = buf.slot_mapping_buf
+
+            for num_reqs in capture_counts:
+                shape = (bucket, num_reqs)
+                entered_capture = False
+                captured = False
+                error = None
                 try:
-                    # Distribute bucket tokens evenly across num_reqs for capture
-                    req_lens = _capture_request_lengths(
-                        bucket, num_reqs, max_context_len, custom_total_buckets
-                    )
-                    if custom_total_buckets and max_context_len:
-                        if bucket > max_context_len:
-                            # The bucket is a sum over requests; dummy RoPE
-                            # positions must still restart at zero per row.
-                            positions = _capture_dummy_positions(req_lens, runner.device)
-                            if buf.positions_buf.ndim == 1:
-                                buf.positions_buf.copy_(positions)
-                            else:
-                                buf.positions_buf[:] = positions
-
-                    # Set up seq_lens and query_start_loc for (bucket, num_reqs)
-                    if hasattr(runner, "seq_lens") and hasattr(runner, "optimistic_seq_lens_cpu"):
-                        for i, rlen in enumerate(req_lens):
-                            runner.optimistic_seq_lens_cpu[i] = rlen
-                        runner.optimistic_seq_lens_cpu[num_reqs:].fill_(0)
-                        runner.seq_lens.copy_(runner.optimistic_seq_lens_cpu, non_blocking=True)
-
-                    if hasattr(runner, "query_start_loc"):
-                        runner.query_start_loc.np[0] = 0
-                        curr = 0
-                        for i, rlen in enumerate(req_lens):
-                            curr += rlen
-                            runner.query_start_loc.np[i + 1] = curr
-                        runner.query_start_loc.np[num_reqs + 1 :] = 0
-                        runner.query_start_loc.copy_to_gpu()
-
-                    # Build attention metadata for (bucket, num_reqs)
-                    attn_metadata, _ = runner._build_attention_metadata(
-                        num_tokens=bucket,
-                        num_tokens_padded=bucket,
-                        num_reqs=num_reqs,
-                        max_query_len=_capture_query_len(
-                            bucket, max_context_len, custom_total_buckets
-                        ),
-                        ubatch_slices=None,
-                        for_cudagraph_capture=True,
-                        slot_mappings=slot_mappings_by_group,
-                    )
-
-                    # The captured flash-attention call bakes max_seqlen_k from
-                    # this metadata scalar; the replay then admits requests
-                    # whose KV length (num_computed + scheduled) fits within
-                    # this bound. Requests beyond it fall back to eager
-                    # (checked in execute_model_prefill).
-                    #
-                    # The default couples the bound to the bucket (2x), which
-                    # only holds when a batch schedules roughly its own KV
-                    # length. A prefix-cache hit schedules just the uncached
-                    # tail, so it matches the smallest bucket while its KV
-                    # length is the full context -- every hit replay is then
-                    # rejected. get_kv_capture_bound widens the bound without
-                    # touching buckets that already cover their contexts, so
-                    # miss-path graphs stay byte-identical to the default.
-                    bound = self._kv_capture_bound(bucket)
-                    if custom_total_buckets and max_context_len:
-                        bound = min(bound, max_context_len)
-                    if bound < max(req_lens):
-                        logger.warning(
-                            "Prefill graph KV bound %d is below request length %d; replays "
-                            "for this bucket can never cover their own query extent.",
-                            bound,
-                            max(req_lens),
+                    with tp_graph_preflight(coordinate_tp, "Prefill capture inputs", shape):
+                        # Distribute bucket tokens evenly across num_reqs for capture
+                        req_lens = _capture_request_lengths(
+                            bucket, num_reqs, max_context_len, custom_total_buckets
                         )
-                    self._apply_max_seq_len_bound(attn_metadata, bound)
-                    buf.max_seq_len_bounds[num_reqs] = bound
+                        if custom_total_buckets and max_context_len:
+                            if bucket > max_context_len:
+                                # The bucket is a sum over requests; dummy RoPE
+                                # positions must still restart at zero per row.
+                                positions = _capture_dummy_positions(req_lens, runner.device)
+                                if buf.positions_buf.ndim == 1:
+                                    buf.positions_buf.copy_(positions)
+                                else:
+                                    buf.positions_buf[:] = positions
 
-                    # Native FA3 AOT scheduler metadata was built for the
-                    # dummy capture lengths and is not refreshed on replay.
-                    # Let FA3 schedule from the replay's live lengths instead.
-                    parallel_config = getattr(
-                        getattr(runner, "vllm_config", None), "parallel_config", None
-                    )
-                    self._disable_stale_native_fa_scheduler(
-                        attn_metadata,
-                        getattr(parallel_config, "decode_context_parallel_size", None),
-                    )
-
-                    # Rebind the block table, seq_lens, and query_start_loc
-                    # to static per-bucket buffers: a captured graph bakes the
-                    # pointer address, so the tensor at that address must stay
-                    # stable for the lifetime of the graph. The runner's live
-                    # per-batch tensors are overwritten (or reallocated) for
-                    # the next batch, so the graph must never bake them.
-                    bt_metas = (
-                        list(attn_metadata.values())
-                        if isinstance(attn_metadata, dict)
-                        else [attn_metadata]
-                    )
-                    for meta in bt_metas:
-                        if not hasattr(meta, "block_table"):
-                            continue
-                        bt_shape = meta.block_table.shape
-                        # Pre-allocated at init from the model config; re-size
-                        # only if the metadata's width exceeds it (should not
-                        # happen — config-derived widths match).
-                        if (
-                            buf.block_table_buf is None
-                            or bt_shape[1] > buf.block_table_buf.shape[1]
+                        # Set up seq_lens and query_start_loc for (bucket, num_reqs)
+                        if hasattr(runner, "seq_lens") and hasattr(
+                            runner, "optimistic_seq_lens_cpu"
                         ):
-                            buf.block_table_buf = torch.zeros(
-                                (SUPPORTED_NUM_REQS[-1], bt_shape[1]),
-                                dtype=meta.block_table.dtype,
-                                device=runner.device,
-                            )
-                        meta.block_table = buf.block_table_buf[: bt_shape[0], : bt_shape[1]]
-                        # Rebind seq_lens / query_start_loc to the static
-                        # buffers pre-allocated at init: the replay refreshes
-                        # them before every execution (see execute_model_prefill).
-                        if hasattr(meta, "seq_lens") and meta.seq_lens is not None:
-                            static_seq_lens = buf.seq_lens_buf[: meta.seq_lens.shape[0]]
-                            static_seq_lens.copy_(meta.seq_lens)
-                            meta.seq_lens = static_seq_lens
-                        if hasattr(meta, "query_start_loc") and meta.query_start_loc is not None:
-                            static_query_start_loc = buf.query_start_loc_buf[
-                                : meta.query_start_loc.shape[0]
-                            ]
-                            static_query_start_loc.copy_(meta.query_start_loc)
-                            meta.query_start_loc = static_query_start_loc
+                            for i, rlen in enumerate(req_lens):
+                                runner.optimistic_seq_lens_cpu[i] = rlen
+                            runner.optimistic_seq_lens_cpu[num_reqs:].fill_(0)
+                            runner.seq_lens.copy_(runner.optimistic_seq_lens_cpu, non_blocking=True)
 
-                    if hasattr(attn_metadata, "is_prefill_graph_exec"):
-                        attn_metadata.is_prefill_graph_exec = True
+                        if hasattr(runner, "query_start_loc"):
+                            runner.query_start_loc.np[0] = 0
+                            curr = 0
+                            for i, rlen in enumerate(req_lens):
+                                curr += rlen
+                                runner.query_start_loc.np[i + 1] = curr
+                            runner.query_start_loc.np[num_reqs + 1 :] = 0
+                            runner.query_start_loc.copy_to_gpu()
 
-                    # Warmup passes
-                    for _ in range(2):
-                        with set_forward_context(
-                            attn_metadata,
-                            runner.vllm_config,
+                        # Build attention metadata for (bucket, num_reqs)
+                        attn_metadata, _ = runner._build_attention_metadata(
                             num_tokens=bucket,
-                            cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                            slot_mapping=slot_mappings_by_layer,
-                        ):
-                            runner.model(
-                                input_ids=buf.input_ids_buf,
-                                positions=buf.positions_buf,
-                            )
-                    torch.accelerator.synchronize()
+                            num_tokens_padded=bucket,
+                            num_reqs=num_reqs,
+                            max_query_len=_capture_query_len(
+                                bucket, max_context_len, custom_total_buckets
+                            ),
+                            ubatch_slices=None,
+                            for_cudagraph_capture=True,
+                            slot_mappings=slot_mappings_by_group,
+                        )
 
-                    # Capture CUDA graph
-                    graph = torch.musa.MUSAGraph() if musa else torch.cuda.CUDAGraph()
-                    with (
-                        # These graphs replay only for fresh prompts when dense
-                        # Prefill is requested (see beam_dense_prefill).
-                        fresh_prefill_capture(),
-                        (torch.musa if musa else torch.cuda).graph(
-                            graph,
-                            pool=pool,
-                            stream=(torch.musa if musa else torch.cuda).current_stream(),
-                        ),
-                        set_forward_context(
+                        # The captured flash-attention call bakes max_seqlen_k from
+                        # this metadata scalar; the replay then admits requests
+                        # whose KV length (num_computed + scheduled) fits within
+                        # this bound. Requests beyond it fall back to eager
+                        # (checked in execute_model_prefill).
+                        #
+                        # The default couples the bound to the bucket (2x), which
+                        # only holds when a batch schedules roughly its own KV
+                        # length. A prefix-cache hit schedules just the uncached
+                        # tail, so it matches the smallest bucket while its KV
+                        # length is the full context -- every hit replay is then
+                        # rejected. get_kv_capture_bound widens the bound without
+                        # touching buckets that already cover their contexts, so
+                        # miss-path graphs stay byte-identical to the default.
+                        bound = self._kv_capture_bound(bucket)
+                        if custom_total_buckets and max_context_len:
+                            bound = min(bound, max_context_len)
+                        if bound < max(req_lens):
+                            logger.warning(
+                                "Prefill graph KV bound %d is below request length %d; replays "
+                                "for this bucket can never cover their own query extent.",
+                                bound,
+                                max(req_lens),
+                            )
+                        self._apply_max_seq_len_bound(attn_metadata, bound)
+
+                        # Native FA3 AOT scheduler metadata was built for the
+                        # dummy capture lengths and is not refreshed on replay.
+                        # Let FA3 schedule from the replay's live lengths instead.
+                        parallel_config = getattr(
+                            getattr(runner, "vllm_config", None), "parallel_config", None
+                        )
+                        self._disable_stale_native_fa_scheduler(
                             attn_metadata,
-                            runner.vllm_config,
-                            num_tokens=bucket,
-                            cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                            slot_mapping=slot_mappings_by_layer,
-                        ),
-                    ):
+                            getattr(parallel_config, "decode_context_parallel_size", None),
+                        )
+
+                        # Rebind the block table, seq_lens, and query_start_loc
+                        # to static per-bucket buffers: a captured graph bakes the
+                        # pointer address, so the tensor at that address must stay
+                        # stable for the lifetime of the graph. The runner's live
+                        # per-batch tensors are overwritten (or reallocated) for
+                        # the next batch, so the graph must never bake them.
+                        bt_metas = (
+                            list(attn_metadata.values())
+                            if isinstance(attn_metadata, dict)
+                            else [attn_metadata]
+                        )
+                        for meta in bt_metas:
+                            if not hasattr(meta, "block_table"):
+                                continue
+                            bt_shape = meta.block_table.shape
+                            # Pre-allocated at init from the model config; re-size
+                            # only if the metadata's width exceeds it (should not
+                            # happen — config-derived widths match).
+                            if (
+                                buf.block_table_buf is None
+                                or bt_shape[1] > buf.block_table_buf.shape[1]
+                            ):
+                                buf.block_table_buf = torch.zeros(
+                                    (SUPPORTED_NUM_REQS[-1], bt_shape[1]),
+                                    dtype=meta.block_table.dtype,
+                                    device=runner.device,
+                                )
+                            meta.block_table = buf.block_table_buf[: bt_shape[0], : bt_shape[1]]
+                            # Rebind seq_lens / query_start_loc to the static
+                            # buffers pre-allocated at init: the replay refreshes
+                            # them before every execution (see execute_model_prefill).
+                            if hasattr(meta, "seq_lens") and meta.seq_lens is not None:
+                                static_seq_lens = buf.seq_lens_buf[: meta.seq_lens.shape[0]]
+                                static_seq_lens.copy_(meta.seq_lens)
+                                meta.seq_lens = static_seq_lens
+                            if (
+                                hasattr(meta, "query_start_loc")
+                                and meta.query_start_loc is not None
+                            ):
+                                static_query_start_loc = buf.query_start_loc_buf[
+                                    : meta.query_start_loc.shape[0]
+                                ]
+                                static_query_start_loc.copy_(meta.query_start_loc)
+                                meta.query_start_loc = static_query_start_loc
+
+                        if hasattr(attn_metadata, "is_prefill_graph_exec"):
+                            attn_metadata.is_prefill_graph_exec = True
+                        if coordinate_tp:
+                            torch.accelerator.synchronize()
+
+                    for warmup in range(2):
+                        warmup_plan = (*shape, warmup)
+                        with ExitStack() as contexts:
+                            with tp_graph_preflight(
+                                coordinate_tp, "Prefill warmup context", warmup_plan
+                            ):
+                                contexts.enter_context(
+                                    set_forward_context(
+                                        attn_metadata,
+                                        runner.vllm_config,
+                                        num_tokens=bucket,
+                                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                        slot_mapping=slot_mappings_by_layer,
+                                    )
+                                )
+                            with tp_graph_preflight(
+                                coordinate_tp, "Prefill warmup completion", warmup_plan
+                            ):
+                                runner.model(
+                                    input_ids=buf.input_ids_buf,
+                                    positions=buf.positions_buf,
+                                )
+                                contexts.close()
+                                if coordinate_tp:
+                                    torch.accelerator.synchronize()
+
+                    with ExitStack() as contexts:
+                        # Gloo still runs on the CPU group after the local
+                        # capture context is entered. Vote before the first
+                        # model operation can enter an MCCL collective.
+                        with tp_graph_preflight(coordinate_tp, "Prefill graph entry", shape):
+                            torch.accelerator.synchronize()
+                            graph = accelerator.MUSAGraph() if musa else accelerator.CUDAGraph()
+                            contexts.enter_context(fresh_prefill_capture())
+                            contexts.enter_context(
+                                accelerator.graph(
+                                    graph,
+                                    pool=pool,
+                                    stream=accelerator.current_stream(),
+                                )
+                            )
+                            contexts.enter_context(
+                                set_forward_context(
+                                    attn_metadata,
+                                    runner.vllm_config,
+                                    num_tokens=bucket,
+                                    cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                    slot_mapping=slot_mappings_by_layer,
+                                )
+                            )
+                        entered_capture = True
                         output = runner.model(
                             input_ids=buf.input_ids_buf,
                             positions=buf.positions_buf,
                         )
 
                     torch.accelerator.synchronize()
+                    captured = True
+                except Exception as exc:  # noqa: BLE001
+                    if coordinate_tp and not entered_capture:
+                        raise
+                    if isinstance(exc, RuntimeError) and is_recoverable_capture_error(exc):
+                        try:
+                            torch.accelerator.synchronize()
+                        except Exception as sync_error:
+                            if not coordinate_tp:
+                                raise
+                            error = sync_error
+                        logger.warning(
+                            "Failed to capture Prefill CUDA graph for bucket %d (num_reqs=%d): %r.",
+                            bucket,
+                            num_reqs,
+                            exc,
+                        )
+                    elif coordinate_tp:
+                        error = exc
+                    else:
+                        raise
+
+                if coordinate_tp and not agree_tp_graph(
+                    "Prefill capture completion", shape if captured else None, error=error
+                ):
+                    continue
+                if captured:
+                    buf.max_seq_len_bounds[num_reqs] = bound
                     buf.captured_graphs[num_reqs] = graph
                     buf.output_bufs[num_reqs] = output
                     buf.static_attn_metadatas[num_reqs] = attn_metadata
-
-                except Exception as e:  # noqa: BLE001
-                    if not isinstance(e, RuntimeError) or not is_recoverable_capture_error(e):
-                        raise
-                    torch.accelerator.synchronize()
-                    logger.warning(
-                        "Failed to capture Prefill CUDA graph for bucket %d (num_reqs=%d): %r.",
-                        bucket,
-                        num_reqs,
-                        e,
-                    )
 
         captured_summary = {
             b: list(self.buffers[b].captured_graphs.keys())
@@ -375,6 +445,14 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
         """Returns True if a Graph has been captured for this bucket and num_reqs."""
         buf = self.buffers.get(bucket)
         return buf is not None and buf.has_captured_graph(num_reqs)
+
+    def captured_shapes(self) -> list[list[int]]:
+        return sorted(
+            [num_reqs, bucket]
+            for bucket, buffer in self.buffers.items()
+            for num_reqs in buffer.captured_graphs
+            if buffer.has_captured_graph(num_reqs)
+        )
 
     def _kv_capture_bound(self, bucket: int) -> int:
         """KV bound baked into this bucket's graph.
@@ -457,6 +535,8 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
         positions: torch.Tensor | None,
         slot_mapping: torch.Tensor | None,
         num_scheduled_tokens: list[int] | dict[Any, int],
+        *,
+        agree_replay: Callable[[tuple[object, ...]], bool] | None = None,
     ) -> torch.Tensor | None:
         """Populates static device buffers, replays captured CUDA Graph for num_reqs, and returns output."""
         token_counts = (
@@ -613,6 +693,9 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
 
         # Replay the captured graph for num_reqs.
         graph = buf.captured_graphs[num_reqs]
+        if agree_replay is not None and not agree_replay((bucket, num_reqs, tuple(token_counts))):
+            self.last_replay_reason = "tp_graph_plan_mismatch"
+            return None
         graph.replay()
         self.last_replay_reason = "replay"
 

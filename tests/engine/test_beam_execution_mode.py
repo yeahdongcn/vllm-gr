@@ -40,7 +40,7 @@ def test_v1_requires_native_async() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_musa_beam_tp2_requires_local_eager_v1_mp() -> None:
+def test_musa_beam_tp2_requires_local_v1_mp() -> None:
     config = SimpleNamespace(
         additional_config={},
         scheduler_config=SimpleNamespace(async_scheduling=True),
@@ -65,7 +65,6 @@ def test_musa_beam_tp2_requires_local_eager_v1_mp() -> None:
         (config.parallel_config, "distributed_executor_backend", "ray"),
         (config.parallel_config, "nnodes", 2),
         (config.parallel_config, "disable_custom_all_reduce", False),
-        (config.model_config, "enforce_eager", False),
         (config, "use_v2_model_runner", True),
     )
     for target, field, bad_value in invalid:
@@ -75,8 +74,8 @@ def test_musa_beam_tp2_requires_local_eager_v1_mp() -> None:
             validate_gr_execution_config(config)
         setattr(target, field, valid)
     set_deployment(config, prefill_graph_enabled=True)
-    with pytest.raises(ValueError, match="disabled Prefill graph"):
-        validate_gr_execution_config(config)
+    config.model_config.enforce_eager = False
+    validate_gr_execution_config(config)
 
 
 def test_v1_npu_startup_routes_to_acl_graph_capture(

@@ -88,6 +88,16 @@ def test_every_rank_must_report_same_initialized_implementation() -> None:
             value, [report, report | {"runner": "other.Runner"}], expected_workers=2
         )
 
+    with pytest.raises(RuntimeError, match="workers disagree"):
+        readiness.validate_worker_readiness(
+            value,
+            [
+                report | {"graph": report["graph"] | {"prefill_captured": [[1, 32]]}},
+                report | {"graph": report["graph"] | {"prefill_captured": [[1, 16]]}},
+            ],
+            expected_workers=2,
+        )
+
 
 def test_explicit_decode_and_per_kind_attention_are_honored() -> None:
     from dataclasses import replace

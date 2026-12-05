@@ -17,6 +17,12 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     should_replay_decode_graph,
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
+from vllm_gr.v1.worker.cuda.tp_graph import (
+    agree_tp_graph,
+    tp_graph_preflight,
+    use_musa_tp_graph_agreement,
+)
+from vllm_gr.v1.worker.prefill_graph_common import is_prefill_graph_enabled
 
 
 class CudaStageHooksV1(CudaStageHooks):
@@ -60,10 +66,37 @@ class CudaStageHooksV1(CudaStageHooks):
     ) -> torch.Tensor:
         """Run the native prefill execution and extract its logits."""
         worker = self.worker
-        out = original(worker, scheduler_output, *args, **kwargs)
+        if use_musa_tp_graph_agreement(worker, True) and is_prefill_graph_enabled(worker):
+            out = self._prefill_with_agreement(original, scheduler_output, *args, **kwargs)
+        else:
+            out = original(worker, scheduler_output, *args, **kwargs)
         if out is not None or worker.execute_model_state is None:
             raise RuntimeError("native GR Prefill must return logits through execute_model_state")
         return worker.execute_model_state.logits
+
+    def _prefill_with_agreement(
+        self, original: Callable[..., Any], scheduler_output: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        worker = self.worker
+        voted = False
+
+        def agree(plan: tuple[object, ...] | None, *, error: Exception | None = None) -> bool:
+            nonlocal voted
+            voted = True
+            return bool(agree_tp_graph("Prefill", plan, error=error))
+
+        worker._gr_prefill_vote = agree
+        try:
+            out = original(worker, scheduler_output, *args, **kwargs)
+            if not voted:
+                raise RuntimeError("GR TP2 Prefill did not reach model execution")
+            return out
+        except Exception as exc:
+            if not voted:
+                agree(None, error=exc)
+            raise
+        finally:
+            del worker._gr_prefill_vote
 
     def finish_native_output(self) -> None:
         """Drop native results after GR has submitted its output work."""
@@ -123,6 +156,10 @@ class CudaStageHooksV1(CudaStageHooks):
 
         batch_size = len(owner.bindings)
         cfg = _get_gr_config(worker)
+        if use_musa_tp_graph_agreement(
+            worker, cfg.beam_graph_enabled and not worker.model_config.enforce_eager
+        ):
+            return self._decode_tp_graph(owner, cfg)
         if batch_size not in cfg.deployment.beam_batch_sizes or batch_size in getattr(
             worker, "_gr_decode_capture_failures", {}
         ):
@@ -149,6 +186,48 @@ class CudaStageHooksV1(CudaStageHooks):
         # Eager Decode keeps the stage's ``_forward`` entry point; ``_forward``
         # publishes ``hidden`` itself when the LM head is sliced.
         return owner._forward()
+
+    def _decode_tp_graph(self, owner: GPUBeamStageRunner, cfg: Any) -> torch.Tensor | None:
+        """Choose one Decode graph action before entering MCCL on either rank."""
+        assert owner.inputs is not None
+        worker = self.worker
+        owner.graph = None
+        plan = None
+        error = None
+        graph = None
+        capture = False
+        batch_size = len(owner.bindings)
+        if (
+            batch_size in cfg.deployment.beam_batch_sizes
+            and batch_size not in getattr(worker, "_gr_decode_capture_failures", {})
+            and not getattr(worker, "_gr_async_decode_graph_capture_failed", False)
+        ):
+            try:
+                graph = self.decode_graph(batch_size, owner.inputs.width)
+                bucket = getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0)
+                graph.select(batch_size, owner.inputs.width, bucket)
+                capture = not graph.ready
+                if not capture:
+                    graph.prepare_replay()
+                signature = graph.signature
+                plan = (
+                    "capture" if capture else "replay",
+                    signature.batch_size,
+                    signature.beam_width,
+                    signature.num_model_rows,
+                    signature.prefix_bucket,
+                )
+            except Exception as exc:
+                error = exc
+        if not agree_tp_graph("Decode", plan, error=error):
+            return owner._forward()
+        assert graph is not None and plan is not None
+        if capture:
+            graph.capture(owner._forward_hidden, persistent_install=self.persistent_graph_install)
+            with tp_graph_preflight(True, "Decode post-capture replay", plan):
+                graph.prepare_replay()
+        owner.graph = graph
+        return _hidden_logits(owner, graph.replay())
 
     def consume_retirement_state(
         self, scheduler_output: Any, bindings: tuple[BeamRequestBinding, ...]

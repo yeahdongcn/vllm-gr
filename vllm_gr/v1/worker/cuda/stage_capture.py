@@ -22,6 +22,7 @@ from vllm_gr.v1.beam.dispatch import (
     GRStageKind,
     GRStageMetadata,
 )
+from vllm_gr.v1.worker.cuda.tp_graph import tp_graph_preflight, use_musa_tp_graph_agreement
 from vllm_gr.v1.worker.gr_startup import _capture_enabled
 
 if TYPE_CHECKING:
@@ -92,7 +93,9 @@ def _capture_batches(
 
     # Measure or load the device-local prefix cost model before Beam capture.
     # The probe needs the GPU to itself and degrades to no calibration on failure.
-    ensure_prefix_calibration(worker)
+    coordinated = use_musa_tp_graph_agreement(worker, True)
+    with tp_graph_preflight(coordinated, "Decode startup batches", batches):
+        ensure_prefix_calibration(worker)
     failures = {}
     radix_capture_rows: dict[tuple[int, int], bool] | None = {} if log_radix_summary else None
     for batch in batches:
@@ -161,8 +164,11 @@ def _capture_batch(
     )
     scheduled = SimpleNamespace(num_scheduled_tokens=dict.fromkeys(request_ids, 1))
     setattr(scheduled, GR_STAGE_OUTPUT_ATTR, {name: m})
-    owner = get_stage_runner(worker, scheduled, hooks_type=hooks_type, for_startup_capture=True)
-    owner.previous = m
+    coordinated = use_musa_tp_graph_agreement(worker, True)
+    plan = (batch_size, width)
+    with tp_graph_preflight(coordinated, "Decode startup owner", plan):
+        owner = get_stage_runner(worker, scheduled, hooks_type=hooks_type, for_startup_capture=True)
+        owner.previous = m
     # The null block is a safe capture prefix. Real requests replace its
     # contents and actual length while the device table address stays fixed.
     # Both runner surfaces consume the same published KV metadata, without
@@ -171,32 +177,33 @@ def _capture_batch(
     fallback_error = None
     try:
         try:
-            decode = replace(
-                m,
-                kind=GRStageKind.DECODE,
-                stage_index=1,
-                decode_step=0,
-                is_last_stage=True,
-                input_device_state=GRDeviceStateRef(name, 0),
-                output_device_state=GRDeviceStateRef(name, 1),
-                kv_blocks=((0,),) * batch_size,
-            )
-            owner.prepared = owner.prepare_cpu(decode, 0)
-            owner._bind_attention(decode)
-            # Keep the startup fallback graph at model capacity. Measured
-            # length buckets are captured lazily against real request buffers.
-            if getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0):
-                assert owner.inputs is not None
-                owner.metadata.prefix_length_bucket = 0
-                owner.metadata.prefix_max_seq_len = (
-                    (owner.inputs.max_model_len + owner.inputs.block_size - 1)
-                    // owner.inputs.block_size
-                    * owner.inputs.block_size
+            with tp_graph_preflight(coordinated, "Decode startup inputs", plan):
+                decode = replace(
+                    m,
+                    kind=GRStageKind.DECODE,
+                    stage_index=1,
+                    decode_step=0,
+                    is_last_stage=True,
+                    input_device_state=GRDeviceStateRef(name, 0),
+                    output_device_state=GRDeviceStateRef(name, 1),
+                    kv_blocks=((0,),) * batch_size,
                 )
-            owner.input_ids.zero_()
-            owner.positions.zero_()
-            owner.execution_mask.zero_()
-            owner.beam.session.context.decode_step_buf.fill_(-1)
+                owner.prepared = owner.prepare_cpu(decode, 0)
+                owner._bind_attention(decode)
+                # Keep the startup fallback graph at model capacity. Measured
+                # length buckets are captured lazily against real request buffers.
+                if getattr(getattr(owner, "metadata", None), "prefix_length_bucket", 0):
+                    assert owner.inputs is not None
+                    owner.metadata.prefix_length_bucket = 0
+                    owner.metadata.prefix_max_seq_len = (
+                        (owner.inputs.max_model_len + owner.inputs.block_size - 1)
+                        // owner.inputs.block_size
+                        * owner.inputs.block_size
+                    )
+                owner.input_ids.zero_()
+                owner.positions.zero_()
+                owner.execution_mask.zero_()
+                owner.beam.session.context.decode_step_buf.fill_(-1)
             try:
                 graph = owner.capture_forward()
             except BeamDecodeCaptureUnsupported as error:
