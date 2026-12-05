@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -18,7 +17,6 @@ __all__ = [
     "cached_seqlens_views",
     "create_beam_tensors",
     "create_std_tensors",
-    "get_schedule",
     "pack_int32_to_dev",
     "upload_incremental_seqlens",
 ]
@@ -46,23 +44,11 @@ class BeamTensorContext:
     device: torch.device
     block_size: int
     fixed_buffers: bool
-    is_cuda: bool
-    is_npu: bool
+    device_seqlens: bool
+    non_blocking_uploads: bool
+    slice_identity_block_rows: bool
     cache: dict
     buffers: BeamTensorBuffers
-    num_heads_q: int = 0
-    num_kv_heads: int = 0
-    headdim: int = 0
-    kv_cache_dtype: torch.dtype = torch.float16
-    aot_schedule: bool = False
-    aot_sliding_window: tuple[int, int] | None = None
-    cache_dtype: str = "auto"
-
-
-def _get_fp8_dtype_for_flashattn(kv_cache_dtype: str) -> torch.dtype:
-    if kv_cache_dtype in ("fp8", "fp8_e4m3"):
-        return torch.float8_e4m3fn
-    raise ValueError(f"Unrecognized FP8 dtype: {kv_cache_dtype}")
 
 
 def cached_seqlens_views(
@@ -148,7 +134,7 @@ def upload_incremental_seqlens(
                 (prefix_cu_seqlens_q_view, [0] + list(prefix_cu_seqlens_q_cpu)),
                 (suffix_cu_seqlens_q_view, [0] + list(suffix_cu_seqlens_q_cpu)),
             ],
-            non_blocking=ctx.is_npu,
+            non_blocking=ctx.non_blocking_uploads,
         )
         uploaded.add(geom_key)
 
@@ -171,44 +157,6 @@ def upload_incremental_seqlens(
             out=suffix_cu_seqlens_k_view,
         )
     return True
-
-
-def get_schedule(
-    ctx: BeamTensorContext,
-    *,
-    batch_size: int,
-    cu_query_lens: torch.Tensor,
-    max_query_len: int,
-    seqlens: torch.Tensor,
-    max_seq_len: int,
-    causal: bool,
-    max_num_splits: int,
-    scheduler: Callable[..., dict | None] | None,
-) -> dict | None:
-    if not ctx.aot_schedule:
-        return None
-
-    if ctx.cache_dtype.startswith("fp8"):
-        qkv_dtype = _get_fp8_dtype_for_flashattn(ctx.cache_dtype)
-    else:
-        qkv_dtype = ctx.kv_cache_dtype
-
-    assert scheduler is not None
-    return scheduler(
-        batch_size=batch_size,
-        max_seqlen_q=max_query_len,
-        max_seqlen_k=max_seq_len,
-        num_heads_q=ctx.num_heads_q,
-        num_heads_kv=ctx.num_kv_heads,
-        headdim=ctx.headdim,
-        cache_seqlens=seqlens,
-        qkv_dtype=qkv_dtype,
-        cu_seqlens_q=cu_query_lens,
-        page_size=ctx.block_size,
-        causal=causal,
-        window_size=ctx.aot_sliding_window,
-        num_splits=max_num_splits,
-    )
 
 
 def pack_int32_to_dev(
@@ -343,7 +291,7 @@ def create_std_tensors(
         std_block_table = common_attn_metadata.block_table_tensor[
             std_req_idxs, :num_std_blocks
         ].contiguous()
-        if ctx.is_cuda:
+        if ctx.device_seqlens:
             # Tests / kernel harnesses that skip __init__ buffer alloc.
             std_cu_seqlens_q_device = torch.tensor(
                 [0] + std_cu_seqlens_q_cpu, dtype=torch.int32, device=device
@@ -383,9 +331,7 @@ def create_beam_tensors(
     prefix_req_idxs_cpu,
     max_prefix_blocks_count,
     device,
-    max_num_splits: int,
     *,
-    scheduler: Callable[..., dict | None] | None = None,
     geom_key=None,
     decode_step: int | None = None,
     prefix_indices_contiguous: bool | None = None,
@@ -401,7 +347,6 @@ def create_beam_tensors(
         prefix_max_q_len = prefix_max_seq_len = 0
         suffix_cu_seqlens_q_device = suffix_cu_seqlens_k_device = suffix_seqlens_kv_device = None
         suffix_max_q_len = suffix_max_seq_len = 0
-        prefix_scheduler_metadata = None
         return (
             prefix_indices_tensor,
             prefix_seqlens_kv_device,
@@ -414,7 +359,6 @@ def create_beam_tensors(
             suffix_cu_seqlens_q_device,
             suffix_cu_seqlens_k_device,
             suffix_max_q_len,
-            prefix_scheduler_metadata,
         )
 
     num_prefix = len(prefix_indices)
@@ -477,7 +421,7 @@ def create_beam_tensors(
         if geom_key is None or geom_key not in copied:
             source = common_attn_metadata.block_table_tensor
             if (
-                ctx.is_npu
+                ctx.slice_identity_block_rows
                 and geom_key is not None
                 and all(row == index for index, row in enumerate(prefix_req_idxs_cpu))
             ):
@@ -572,7 +516,7 @@ def create_beam_tensors(
                     (suffix_cu_seqlens_k_device, [0] + list(suffix_cu_seqlens_kv_cpu)),
                 ],
             )
-    elif ctx.is_cuda:
+    elif ctx.device_seqlens:
         # Tests / kernel harnesses that skip __init__ buffer alloc.
         prefix_seqlens_kv_device = torch.tensor(
             prefix_seqlens_kv_cpu, dtype=torch.int32, device=device
@@ -600,28 +544,6 @@ def create_beam_tensors(
         suffix_cu_seqlens_q_device = None
         suffix_cu_seqlens_k_device = None
 
-    # The FA2 scheduler metadata is a pure function of geometry-fixed
-    # inputs on the incremental path (cached cu_seqlens views, constant
-    # max lens, constant beam-width token count), so it is cached per
-    # geom_key instead of being rebuilt every decode step.
-    schedule_cache = ctx.cache.setdefault("schedule", {})
-    if geom_key is not None and geom_key in schedule_cache:
-        prefix_scheduler_metadata = schedule_cache[geom_key]
-    else:
-        prefix_scheduler_metadata = get_schedule(
-            ctx,
-            batch_size=len(prefix_seqlens_q_cpu),
-            cu_query_lens=prefix_cu_seqlens_q_device,
-            max_query_len=prefix_max_q_len,
-            seqlens=prefix_seqlens_kv_device,
-            max_seq_len=prefix_max_seq_len,
-            causal=False,
-            max_num_splits=max_num_splits,
-            scheduler=scheduler,
-        )
-        if geom_key is not None:
-            schedule_cache[geom_key] = prefix_scheduler_metadata
-
     return (
         prefix_indices_tensor,
         prefix_seqlens_kv_device,
@@ -634,5 +556,4 @@ def create_beam_tensors(
         suffix_cu_seqlens_q_device,
         suffix_cu_seqlens_k_device,
         suffix_max_q_len,
-        prefix_scheduler_metadata,
     )

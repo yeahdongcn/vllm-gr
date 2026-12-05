@@ -7,6 +7,7 @@ from typing import Any, cast
 
 import pytest
 import torch
+from vllm import envs
 
 from tests.helpers.gr_config import table_constraint
 from vllm_gr.config import (
@@ -16,7 +17,9 @@ from vllm_gr.config import (
     gr_config_from_mapping,
     gr_config_to_mapping,
 )
-from vllm_gr.v1.attention.backends import beam_attn, beam_attn_gpu
+from vllm_gr.v1.attention.backends import beam_attn_gpu
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 
 @pytest.fixture
@@ -105,7 +108,7 @@ def test_special_features_keep_existing_version_or_fail_explicitly(options: dict
 
 
 def _impl() -> Any:
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    impl = object.__new__(CudaBeamAttentionImpl)
     impl.kv_sharing_target_layer_name = None
     impl.kv_cache_dtype = "auto"
     impl.sliding_window = (-1, -1)
@@ -130,9 +133,8 @@ def test_forward_routes_both_prefill_entries_without_changing_decode(
         cascade_attention=lambda **kwargs: calls.append(kwargs),
         prefill_attention=lambda **kwargs: calls.append(kwargs),
     )
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function)
     impl = _impl()
     q = torch.zeros(4, 2, 8)
     key_cache = torch.zeros(2, 16, 2, 8)
@@ -248,12 +250,10 @@ def test_initialization_preserves_global_decode_config(
         },
     )
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
-    monkeypatch.setattr(beam_attn.envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: beam_attn_gpu)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
     monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", lambda **kwargs: decode_version)
-    impl = beam_attn.BeamAttentionImpl(16, 128, 128**-0.5, 8, None, None, "auto")
+    impl = CudaBeamAttentionImpl(16, 128, 128**-0.5, 8, None, None, "auto")
     assert impl.prefill_flash_attn_version == (
         3 if policy or decode_version == 2 else decode_version
     )
@@ -284,17 +284,19 @@ def test_npu_prefill_default_and_inherit_are_noops(
         additional_config={"vllm_gr": {"gr": {"prefill_flash_attn_version": policy}}}
     )
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", True)
-    execution = SimpleNamespace(get_flash_attn_version=lambda **kw: None)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
+    from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
+
+    monkeypatch.setattr(
+        ascend, "import_module", lambda path: SimpleNamespace(is_available=lambda: True)
+    )
     monkeypatch.setattr(
         beam_attn_gpu,
         "resolve_prefill_flash_attn_version",
         lambda *args, **kw: pytest.fail("NPU must not resolve CUDA FA"),
     )
-    impl = beam_attn.BeamAttentionImpl(16, 128, 128**-0.5, 8, None, None, "auto")
-    assert impl.prefill_flash_attn_version is None
+    impl = AscendBeamAttentionImpl(16, 128, 128**-0.5, 8, None, None, "auto")
+    assert not hasattr(impl, "prefill_flash_attn_version")
+    assert not hasattr(impl, "vllm_flash_attn_version")
 
 
 pytestmark = pytest.mark.cpu_test

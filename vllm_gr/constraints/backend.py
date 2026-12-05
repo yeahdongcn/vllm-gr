@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum, auto
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -15,6 +16,82 @@ from vllm_gr.constraints.scoring import INVALID_LOGIT
 from vllm_gr.constraints.table import ConstraintTableMetadata
 
 _LOGIT_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+
+class BackendState(Enum):
+    """Lifecycle shared by every backend implementation."""
+
+    INITIALIZING = auto()
+    READY = auto()
+    CLOSED = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class Capabilities:
+    """What one built backend can do, so callers stop probing with ``getattr``.
+
+    Flags describe the constructed instance, not the device family. For
+    example, ``sliced_logits`` is true only when this instance accepts logits
+    narrower than the artifact vocabulary at construction, either as a
+    contiguous token window (CUDA) or as a compact stage vocabulary (NPU),
+    and ``host_routing`` is true only when this instance consumes
+    ``HostRoots`` natively on the host without transferring routing IDs to
+    the device. A backend that could support a flag under other construction
+    options still reports ``False`` here.
+    """
+
+    fixed_output: bool = False
+    host_routing: bool = False
+    sliced_logits: bool = False
+    kernel_valid_mask: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SingleRoot:
+    """Every row uses root 0.
+
+    This carries no per-row IDs. Use it only with a single-root artifact: a
+    multi-root table needs ``HostRoots`` or ``DeviceRoots`` so the backend can
+    validate or route each row.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class HostRoots:
+    """One host-side root ID per row, already validated at admission."""
+
+    roots: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceRoots:
+    """One int32 device tensor of root IDs per row."""
+
+    roots: torch.Tensor
+
+
+Routing = SingleRoot | HostRoots | DeviceRoots
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionRequest:
+    """One constrained-selection call, independent of a backend's internals."""
+
+    prefixes: torch.Tensor  # int32 [rows, depth]
+    temperatures: torch.Tensor  # float32 [1] or [rows]
+    step: int
+    top_k: int
+    routing: Routing = field(default_factory=SingleRoot)
+
+
+@dataclass(frozen=True, slots=True)
+class SelectionResult:
+    """Fixed-width constrained candidates on the logits device."""
+
+    token_ids: torch.Tensor  # int32 [rows, top_k]
+    logprobs: torch.Tensor  # float32 [rows, top_k]
+    valid_mask: torch.Tensor  # bool [rows, top_k]
+    valid_counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +104,7 @@ class ConstraintBackendInfo:
     max_rows: int
     host_memory_bytes: int
     device_memory_bytes: int
+    capabilities: Capabilities = field(default_factory=Capabilities)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,13 +149,69 @@ class ConstraintBackend(Protocol):
     @property
     def info(self) -> ConstraintBackendInfo: ...
 
+    @property
+    def state(self) -> BackendState: ...
+
     def select(
         self,
         logits: torch.Tensor,
         metadata: ConstraintMetadata,
     ) -> ConstraintOutput: ...
 
+    def select_request(
+        self,
+        logits: torch.Tensor,
+        request: SelectionRequest,
+    ) -> SelectionResult: ...
+
     def close(self) -> None: ...
+
+
+def request_from_metadata(metadata: ConstraintMetadata) -> SelectionRequest:
+    """Express the legacy per-call metadata as a selection request."""
+
+    routing: Routing = SingleRoot() if metadata.trie_ids is None else DeviceRoots(metadata.trie_ids)
+    return SelectionRequest(
+        prefixes=metadata.prefix_token_ids,
+        temperatures=metadata.temperatures,
+        step=metadata.current_step,
+        top_k=metadata.top_k,
+        routing=routing,
+    )
+
+
+def metadata_from_request(request: SelectionRequest) -> ConstraintMetadata:
+    """Express a selection request through the legacy metadata ABI."""
+
+    if isinstance(request.routing, DeviceRoots):
+        trie_ids = request.routing.roots
+    elif isinstance(request.routing, HostRoots):
+        roots = request.routing.roots
+        if not isinstance(roots, tuple) or any(type(root) is not int for root in roots):
+            raise ValueError("HostRoots must be a tuple of int root IDs")
+        trie_ids = torch.tensor(roots, dtype=torch.int32, device=request.prefixes.device)
+    elif isinstance(request.routing, SingleRoot):
+        trie_ids = None
+    else:
+        raise TypeError(f"unsupported selection routing {type(request.routing).__name__}")
+    return ConstraintMetadata(
+        prefix_token_ids=request.prefixes,
+        temperatures=request.temperatures,
+        current_step=request.step,
+        top_k=request.top_k,
+        trie_ids=trie_ids,
+    )
+
+
+def result_from_output(
+    output: ConstraintOutput, valid_counts: torch.Tensor | None = None
+) -> SelectionResult:
+    return SelectionResult(
+        token_ids=output.token_ids,
+        logprobs=output.logprobs,
+        valid_mask=output.valid_mask,
+        valid_counts=valid_counts,
+    )
 
 
 def validate_select_inputs(
@@ -219,8 +353,21 @@ def build_constraint_output(
 
 __all__ = [
     "INVALID_LOGIT",
+    "BackendState",
+    "Capabilities",
     "ConstraintBackend",
     "ConstraintBackendInfo",
     "ConstraintMetadata",
     "ConstraintOutput",
+    "DeviceRoots",
+    "HostRoots",
+    "Routing",
+    "SelectionRequest",
+    "SelectionResult",
+    "SingleRoot",
+    "build_constraint_output",
+    "metadata_from_request",
+    "request_from_metadata",
+    "result_from_output",
+    "validate_select_inputs",
 ]

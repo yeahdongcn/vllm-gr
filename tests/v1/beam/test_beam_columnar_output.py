@@ -70,7 +70,9 @@ def test_columnar_wire_roundtrip_owns_only_requested_columns(scores: bool, paren
     result = build(layout, values, options, columnar=True)
     assert result.output is not None
     assert all(isinstance(item.sequences, BeamSequenceColumns) for item in result.output.items)
-    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(result), type=BeamBatchResult)
+    decoded: BeamBatchResult = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(result), type=BeamBatchResult
+    )
     values.fill(0)  # The Worker may immediately reuse its host output allocation.
     assert materialize_beam_result(decoded) == expected
     assert decoded.output is not None

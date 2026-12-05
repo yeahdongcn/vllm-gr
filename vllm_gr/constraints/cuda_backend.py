@@ -4,31 +4,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from enum import Enum, auto
+from collections.abc import Callable, Iterable
+from dataclasses import replace
 from typing import TypedDict, cast
 
 import torch
 
 from vllm_gr.constraints.backend import (
+    BackendState,
     ConstraintBackendInfo,
     ConstraintMetadata,
     ConstraintOutput,
+    SelectionRequest,
+    SelectionResult,
     build_constraint_output,
+    metadata_from_request,
+    result_from_output,
     validate_select_inputs,
 )
+from vllm_gr.constraints.readiness import ReadinessCase, run_device_readiness
 from vllm_gr.ops.cuda.rec_constrained_topk import (
     _rec_constrained_topk_cuda_out_unchecked,
     rec_constrained_topk_cuda,
     rec_constrained_topk_cuda_out,
+    select_constrained_slices_cuda_out,
     validate_cuda_sort_capacity,
 )
 
-
-class _BackendState(Enum):
-    INITIALIZING = auto()
-    READY = auto()
-    CLOSED = auto()
+_BackendState = BackendState
 
 
 _ConstraintTables = tuple[
@@ -99,11 +102,40 @@ class CUDAConstraintBackend:
         return self._info
 
     @property
+    def state(self) -> BackendState:
+        return self._state
+
+    def disable_vocab_slice(self) -> None:
+        """Drop slicing and keep ``info.capabilities`` truthful for this instance."""
+
+        if self.vocab_slice is None:
+            return
+        self.vocab_slice = None
+        self._info = replace(
+            self._info,
+            capabilities=replace(self._info.capabilities, sliced_logits=False),
+        )
+
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        return result_from_output(self.select(logits, metadata_from_request(request)))
+
+    @property
     def is_ready(self) -> bool:
         """Whether admission can use this backend without initialization work."""
         return self._state is _BackendState.READY
 
-    def _tables(self) -> _ConstraintTables:
+    @property
+    def projected_vocab_window(self) -> tuple[int, int]:
+        return self.vocab_slice or (0, self.info.table_metadata.vocab_size)
+
+    def candidate_capacity(self, top_k: int) -> int:
+        """Power-of-two capacity covering each row's maximum legal fanout."""
+        info = self.info.table_metadata
+        root_degree = self._max_first_degree if info.trie_count > 1 else self.tables()[0].numel()
+        degree = max(top_k, root_degree, info.max_prefix1_degree, info.max_prefix2_degree, 1)
+        return 1 << (degree - 1).bit_length()
+
+    def tables(self) -> _ConstraintTables:
         tables = (
             self._first_token_ids,
             self._prefix1_offsets,
@@ -155,7 +187,7 @@ class CUDAConstraintBackend:
                 raise ValueError(
                     f"CUDA constraint backend requires CUDA logits, got {logits.device}"
                 )
-        tables = self._tables()
+        tables = self.tables()
         trie_kwargs: _TrieArguments = {}
         if self._info.table_metadata.trie_count > 1:
             if metadata.trie_ids is None:
@@ -233,7 +265,7 @@ class CUDAConstraintBackend:
             top_k=metadata.top_k,
         )
 
-    def _select_for_readiness(
+    def select_for_readiness(
         self, logits: torch.Tensor, metadata: ConstraintMetadata
     ) -> ConstraintOutput:
         if self._state is not _BackendState.INITIALIZING:
@@ -242,14 +274,37 @@ class CUDAConstraintBackend:
         assert output is not None
         return output
 
-    def _mark_ready(self) -> None:
+    def verify(
+        self,
+        *,
+        cases: tuple[ReadinessCase, ...],
+        device: torch.device,
+        dtype: torch.dtype,
+        max_rows: int,
+    ) -> None:
+        """Run the startup probe while the backend is still initializing."""
+
+        if self._state is not _BackendState.INITIALIZING:
+            raise RuntimeError("CUDA readiness can only run while initializing")
+        # CUDA select() uses the shared full-window scoring contract
+        # (candidate scores must be comparable across parent rows).
+        run_device_readiness(
+            self,
+            cases=cases,
+            device=device,
+            dtype=dtype,
+            max_rows=max_rows,
+            normalize_over_candidates=False,
+        )
+
+    def mark_ready(self) -> None:
         if self._state is not _BackendState.INITIALIZING:
             raise RuntimeError("only an initializing CUDA constraint backend can become ready")
         self._state = _BackendState.READY
 
     def warmup_stage_topk(self, dtype: torch.dtype) -> None:
         """Warm V2's device-step kernel for every supported candidate-capacity bucket."""
-        device = self._tables()[0].device
+        device = self.tables()[0].device
         vocab_size = (
             self.vocab_slice[1]
             if self.vocab_slice is not None
@@ -359,6 +414,40 @@ class CUDAConstraintBackend:
             specialize_steps=specialize_steps,
             validate=False,
             build_output=False,
+        )
+
+    def select_slices_out_unchecked(
+        self,
+        tiles: Iterable[tuple[int, torch.Tensor]],
+        metadata: ConstraintMetadata,
+        outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        *,
+        candidate_logits: torch.Tensor,
+        denominator_stats: torch.Tensor,
+        device_step: torch.Tensor | None,
+    ) -> None:
+        """Consume ordered logits tiles from a prevalidated Worker projection."""
+        if not self.is_ready:
+            raise RuntimeError("CUDA constraint backend is not ready")
+        if self.info.table_metadata.trie_count > 1 and metadata.trie_ids is None:
+            raise ValueError("multi-trie CUDA selection requires trie_ids")
+        offset, size = self.projected_vocab_window
+        select_constrained_slices_cuda_out(
+            tiles,
+            metadata.prefix_token_ids,
+            self.tables(),
+            metadata.temperatures,
+            metadata.current_step,
+            metadata.top_k,
+            outputs,
+            candidate_logits=candidate_logits,
+            denominator_stats=denominator_stats,
+            vocab_offset=offset,
+            vocab_size=size,
+            table_vocab_size=self.info.table_metadata.vocab_size,
+            device_step=device_step,
+            trie_ids=metadata.trie_ids,
+            first_token_offsets=self._first_token_offsets,
         )
 
     def close(self) -> None:

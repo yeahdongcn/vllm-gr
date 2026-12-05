@@ -6,22 +6,16 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 
 from tests.helpers.paths import REPO_ROOT
-from vllm_gr.v1.attention import backends
-from vllm_gr.v1.attention.backends import beam_attn
-
-try:
-    import torch_npu  # noqa: F401
-
-    _TORCH_NPU_IMPORTABLE = True
-except (ImportError, RuntimeError):
-    _TORCH_NPU_IMPORTABLE = False
+from vllm_gr.v1.attention.backends import beam_attn_gpu
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 
 def test_facade_import_does_not_load_platform_execution_modules() -> None:
@@ -29,38 +23,18 @@ def test_facade_import_does_not_load_platform_execution_modules() -> None:
     code = """
 import sys
 
+import vllm_gr.platforms
+
+def unexpected_platform_resolution():
+    raise AssertionError("shared attention import must not resolve hardware")
+
+vllm_gr.platforms.get_current_gr_platform = unexpected_platform_resolution
 import vllm_gr.v1.attention.backends.beam_attn
 
+assert "vllm_gr.v1.attention.backends.cuda.beam_attn" not in sys.modules
+assert "vllm_gr.v1.attention.backends.ascend.beam_attn" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_gpu" not in sys.modules
 assert "vllm_gr.v1.attention.backends.beam_attn_npu" not in sys.modules
-"""
-    subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=project_root,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-
-
-def test_cuda_platform_rejects_xllm_execution_mode() -> None:
-    """CUDA + xllm must fail loudly in a fresh process (no NPU stack)."""
-    project_root = REPO_ROOT
-    code = """
-from types import SimpleNamespace
-
-import vllm_gr.v1.attention.backends.beam_attn as beam_attn
-
-beam_attn.CUDA_DEVICE = True
-beam_attn.NPU_DEVICE = False
-beam_attn._NPU_DECODE_EXECUTION_MODE = "xllm"
-
-try:
-    beam_attn._get_platform_execution_module()
-except RuntimeError as exc:
-    assert "requires an Ascend NPU" in str(exc), exc
-else:
-    raise AssertionError("expected RuntimeError for xllm mode on CUDA")
 """
     subprocess.run(
         [sys.executable, "-c", code],
@@ -119,212 +93,48 @@ assert "vllm_gr.v1.attention.backends.beam_attn_npu_xllm" not in sys.modules
     )
 
 
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("cuda_available", "npu_available", "expected"),
-    [
-        (True, False, "gpu"),
-        (False, True, "npu"),
-        (False, False, None),
-        (True, True, None),
-    ],
-)
-def test_platform_dispatch_selects_exactly_one_execution_module(
-    monkeypatch: pytest.MonkeyPatch,
-    cuda_available: bool,
-    npu_available: bool,
-    expected: str | None,
-) -> None:
-    # Standalone probes run before a GR provider is selected.
-    from vllm_gr.platforms import registry
-
-    monkeypatch.setattr(registry, "_ACTIVE_BACKEND", None)
-    gpu_module = ModuleType("vllm_gr.v1.attention.backends.beam_attn_gpu")
-    npu_module = ModuleType("vllm_gr.v1.attention.backends.beam_attn_npu")
-    monkeypatch.setitem(sys.modules, gpu_module.__name__, gpu_module)
-    monkeypatch.setitem(sys.modules, npu_module.__name__, npu_module)
-    monkeypatch.setattr(backends, "beam_attn_gpu", gpu_module, raising=False)
-    monkeypatch.setattr(backends, "beam_attn_npu", npu_module, raising=False)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", cuda_available)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", npu_available)
-
-    if expected is None:
-        with pytest.raises(RuntimeError, match="exactly one active CUDA or NPU"):
-            beam_attn._get_platform_execution_module()
-        return
-
-    selected = beam_attn._get_platform_execution_module()
-    assert selected is (gpu_module if expected == "gpu" else npu_module)
-
-
-@pytest.mark.npu_test  # type: ignore[misc]
-@pytest.mark.skipif(  # type: ignore[misc]
-    not _TORCH_NPU_IMPORTABLE, reason="torch_npu is not installed"
-)
-@pytest.mark.parametrize(  # type: ignore[misc]
-    ("mode", "expected_module_name"),
-    [
-        ("cascade", "vllm_gr.v1.attention.backends.beam_attn_npu"),
-        ("xllm", "vllm_gr.v1.attention.backends.beam_attn_npu_xllm"),
-    ],
-)
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("mode", ["cascade", "xllm"])  # type: ignore[misc]
 def test_npu_dispatch_selects_execution_mode_module(
     monkeypatch: pytest.MonkeyPatch,
     mode: str,
-    expected_module_name: str,
 ) -> None:
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", mode)
+    import vllm.config
 
-    selected = beam_attn._get_platform_execution_module()
-    assert selected.__name__ == expected_module_name
+    from vllm_gr.platforms.ascend import decode
+    from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
 
+    config = SimpleNamespace(additional_config={"vllm_gr": {"gr": {"npu_decode_execution": mode}}})
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
+    selected = SimpleNamespace(is_available=lambda: True)
+    imported = []
 
-def test_cuda_rejects_xllm_execution_mode(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", "xllm")
+    def load(path: str) -> Any:
+        imported.append(path)
+        return selected
 
-    with pytest.raises(RuntimeError, match="requires an Ascend NPU"):
-        beam_attn._get_platform_execution_module()
-
-
-def test_npu_decode_execution_defaults_to_cascade_without_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import vllm.config as vllm_config_mod
-
-    monkeypatch.setattr(
-        vllm_config_mod, "get_current_vllm_config_or_none", lambda: None, raising=False
-    )
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", None)
-
-    assert beam_attn._get_npu_decode_execution() == "cascade"
-    # The unset-config fallback must not poison the process-lifetime cache.
-    assert beam_attn._NPU_DECODE_EXECUTION_MODE is None
+    monkeypatch.setattr(ascend, "import_module", load)
+    impl = AscendBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
+    assert impl._ops is selected
+    assert impl.decode_mode == decode.engine_mode(config) == mode
+    assert imported == [
+        "vllm_gr.v1.attention.backends.beam_attn_npu" + ("_xllm" if mode == "xllm" else "")
+    ]
 
 
-def test_unset_mode_defaults_to_xllm_on_npu_with_operator_library(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unset config + NPU + available xllm-ops resolves to xllm."""
-    import vllm.config as vllm_config_mod
-
+def test_ascend_decode_choices_are_engine_local(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.v1.attention.backends import beam_attn as mod
+    from vllm_gr.platforms.ascend.decode import engine_mode
 
-    monkeypatch.setattr(
-        vllm_config_mod,
-        "get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(additional_config={}),
-        raising=False,
+    auto = SimpleNamespace(additional_config={})
+    explicit = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "cascade"}}}
     )
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", None)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", False)
     monkeypatch.setattr(beam_ops, "is_available", lambda: True)
-
-    assert mod._get_npu_decode_execution() == "xllm"
-    assert mod._NPU_DECODE_EXECUTION_MODE == "xllm"
-
-
-def test_unset_mode_defaults_to_cascade_on_npu_without_operator_library(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unset config + NPU + missing xllm-ops falls back to cascade (logged)."""
-    import vllm.config as vllm_config_mod
-
-    from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.v1.attention.backends import beam_attn as mod
-
-    monkeypatch.setattr(
-        vllm_config_mod,
-        "get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(additional_config={}),
-        raising=False,
-    )
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", None)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", False)
-    monkeypatch.setattr(beam_ops, "is_available", lambda: False)
-    monkeypatch.setattr(beam_ops, "unavailable_reason", lambda: "stub reason")
-
-    assert mod._get_npu_decode_execution() == "cascade"
-    assert mod._NPU_DECODE_EXECUTION_MODE == "cascade"
-
-
-def test_unset_mode_defaults_to_cascade_on_cuda(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Unset config never selects xllm on a CUDA host."""
-    import vllm.config as vllm_config_mod
-
-    from vllm_gr.v1.attention.backends import beam_attn as mod
-
-    monkeypatch.setattr(
-        vllm_config_mod,
-        "get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(additional_config={}),
-        raising=False,
-    )
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", None)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-
-    assert mod._get_npu_decode_execution() == "cascade"
-
-
-def test_explicit_cascade_overrides_platform_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Explicit cascade wins even on NPU with the operator library present."""
-    import vllm.config as vllm_config_mod
-
-    from vllm_gr.ops.npu import beam_ops
-    from vllm_gr.v1.attention.backends import beam_attn as mod
-
-    monkeypatch.setattr(
-        vllm_config_mod,
-        "get_current_vllm_config_or_none",
-        lambda: SimpleNamespace(
-            additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "cascade"}}}
-        ),
-        raising=False,
-    )
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", None)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", False)
-    monkeypatch.setattr(beam_ops, "is_available", lambda: True)
-
-    assert mod._get_npu_decode_execution() == "cascade"
-
-
-def test_npu_decode_execution_reads_and_caches_gr_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import vllm.config as vllm_config_mod
-
-    from vllm_gr.config import NPUDecodeExecution
-
-    vllm_config = SimpleNamespace(
-        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "xllm"}}}
-    )
-    monkeypatch.setattr(
-        vllm_config_mod,
-        "get_current_vllm_config_or_none",
-        lambda: vllm_config,
-        raising=False,
-    )
-    monkeypatch.setattr(beam_attn, "_NPU_DECODE_EXECUTION_MODE", None)
-
-    assert beam_attn._get_npu_decode_execution() == NPUDecodeExecution.XLLM.value
-    assert beam_attn._NPU_DECODE_EXECUTION_MODE == "xllm"
-    # Subsequent reads come from the cache: dropping the config must not
-    # change the resolved mode.
-    monkeypatch.setattr(
-        vllm_config_mod, "get_current_vllm_config_or_none", lambda: None, raising=False
-    )
-    assert beam_attn._get_npu_decode_execution() == "xllm"
+    assert engine_mode(auto) == "xllm"
+    assert engine_mode(explicit) == "cascade"
+    assert engine_mode(None) == "cascade"
+    assert engine_mode(auto) == "xllm"
 
 
 @pytest.mark.parametrize("tuple_cache", [False, True])  # type: ignore[misc]
@@ -344,15 +154,11 @@ def test_forward_preserves_cache_and_attention_arguments(
         reshape_and_cache=reshape_and_cache,
         cascade_attention=cascade_attention,
     )
-    monkeypatch.setattr(
-        beam_attn,
-        "_get_platform_execution_module",
-        lambda: execution,
-    )
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", tuple_cache)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", not tuple_cache)
-
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function)
+    impl = object.__new__(AscendBeamAttentionImpl if tuple_cache else CudaBeamAttentionImpl)
+    if tuple_cache:
+        impl._ops = execution
     impl.kv_sharing_target_layer_name = None
     impl.kv_cache_dtype = "auto"
     impl.sliding_window = (6, 0)
@@ -414,7 +220,10 @@ def test_forward_preserves_cache_and_attention_arguments(
     assert cascade_args["sliding_window_size"] == [6, 0]
     assert cascade_args["scale"] == 0.5
     assert cascade_args["logits_soft_cap"] == 9.0
-    assert cascade_args["vllm_flash_attn_version"] == 3
+    if tuple_cache:
+        assert "vllm_flash_attn_version" not in cascade_args
+    else:
+        assert cascade_args["vllm_flash_attn_version"] == 3
     assert cascade_args["s_aux"] is impl.sinks
     assert cascade_args["alibi_slopes"] is impl.alibi_slopes
 
@@ -442,9 +251,8 @@ def test_forward_incremental_uses_beam_pool_and_skips_paged_cache(
         cascade_attention=cascade_attention,
         cache_unshared_kv=write_eager_step,
     )
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function)
 
     # Create a session using our 3-layer architecture
     context = BeamAttentionContext(
@@ -470,7 +278,7 @@ def test_forward_incremental_uses_beam_pool_and_skips_paged_cache(
         prefix_indices=torch.arange(2),
     )
 
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    impl = object.__new__(CudaBeamAttentionImpl)
     impl.kv_sharing_target_layer_name = None
     impl.kv_cache_dtype = "auto"
     impl.sliding_window = (-1, -1)
@@ -552,7 +360,9 @@ def test_npu_prefill_attention_consumes_common_metadata(
         beam_attn_npu = importlib.import_module(npu_name)
     monkeypatch.setattr(beam_attn_npu, "torch_npu", fake_torch_npu)
 
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
+    from vllm_gr.v1.attention.backends.ascend.metadata import (
+        AscendBeamAttentionMetadata as BeamAttentionMetadata,
+    )
 
     block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
     metadata = BeamAttentionMetadata(
@@ -588,7 +398,6 @@ def test_npu_prefill_attention_consumes_common_metadata(
         sliding_window_size=None,
         scale=0.125,
         logits_soft_cap=0.0,
-        vllm_flash_attn_version=0,
     )
 
     assert fia_kwargs["query"].shape == (7, 8, 64)
@@ -613,20 +422,13 @@ pytestmark = pytest.mark.cpu_test
 def test_incremental_forward_rejects_invalid_state_before_cache_write(
     monkeypatch: pytest.MonkeyPatch, invalid: str
 ) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
     def unexpected(*args: Any, **kwargs: Any) -> None:
         raise AssertionError("invalid beam state reached a device operation")
 
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
-    monkeypatch.setattr(
-        beam_attn,
-        "_get_platform_execution_module",
-        lambda: SimpleNamespace(
-            reshape_and_cache=unexpected, cache_unshared_kv=unexpected, cascade_attention=unexpected
-        ),
-    )
+    for name in ("reshape_and_cache", "cache_unshared_kv", "cascade_attention"):
+        monkeypatch.setattr(beam_attn_gpu, name, unexpected)
     session = SimpleNamespace(is_active=invalid != "inactive-session", pools=[])
     metadata = SimpleNamespace(
         is_beam_decode=invalid != "old-metadata",
@@ -634,7 +436,7 @@ def test_incremental_forward_rejects_invalid_state_before_cache_write(
         suffix_max_q_len=2 if invalid == "multi-query" else 1,
         beam_session=None if invalid == "missing-session" else session,
     )
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    impl = object.__new__(CudaBeamAttentionImpl)
     impl.vllm_flash_attn_version = 2
     impl.head_size = 8
     tensor = torch.empty(2, 1, 8)
@@ -648,3 +450,52 @@ def test_incremental_forward_rejects_invalid_state_before_cache_write(
             metadata,
             output=tensor,
         )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_ascend_impl_keeps_engine_mode_after_another_engine_initializes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vllm.config
+
+    from vllm_gr.ops.npu import beam_ops
+    from vllm_gr.platforms.ascend.decode import engine_mode
+    from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
+
+    auto = SimpleNamespace(additional_config={})
+    cascade = SimpleNamespace(
+        additional_config={"vllm_gr": {"gr": {"npu_decode_execution": "cascade"}}}
+    )
+    modules = {name: SimpleNamespace(is_available=lambda: True) for name in ("cascade", "xllm")}
+    monkeypatch.setattr(beam_ops, "is_available", lambda: True)
+    monkeypatch.setattr(
+        ascend,
+        "import_module",
+        lambda path: modules["xllm" if path.endswith("_xllm") else "cascade"],
+    )
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: auto)
+    first = AscendBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
+    monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: cascade)
+    second = AscendBeamAttentionImpl(2, 64, 0.125, 1, None, None, "auto")
+    monkeypatch.setattr(beam_ops, "is_available", lambda: False)
+    assert first.decode_mode == engine_mode(auto) == "xllm"
+    assert first._ops is modules["xllm"]
+    assert second.decode_mode == engine_mode(cascade) == "cascade"
+    assert second._ops is modules["cascade"]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("backend", ["cuda", "ascend"])  # type: ignore[misc]
+def test_impl_rejects_unavailable_kernels_during_construction(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+) -> None:
+    from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
+
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: False)
+    monkeypatch.setattr(
+        ascend, "import_module", lambda path: SimpleNamespace(is_available=lambda: False)
+    )
+    impl_cls = CudaBeamAttentionImpl if backend == "cuda" else AscendBeamAttentionImpl
+    with pytest.raises(RuntimeError, match="FlashAttention varlen support|unavailable"):
+        impl_cls(2, 64, 0.125, 1, None, None, "auto")

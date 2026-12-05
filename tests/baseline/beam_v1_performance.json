@@ -1,0 +1,633 @@
+{
+  "schema_version": 2,
+  "reference": {
+    "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e",
+    "hardware": "name, memory.total [MiB], driver_version\nNVIDIA L4, 23034 MiB, 580.178.04",
+    "runtime": {
+      "python": "3.12.3",
+      "torch": "2.13.0+cu130",
+      "cuda": "13.0",
+      "vllm": "0.30.0",
+      "vllm_gr": "0.30.0",
+      "device": "NVIDIA L4",
+      "runner": "v1",
+      "beam_graph_enabled": true,
+      "graph_replay_verified": false
+    },
+    "settings": {
+      "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+      "model": "OpenOneRec/OneRec-1.7B",
+      "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+      "input_tokens_including_sid_begin": 1024,
+      "beam_width": 128,
+      "generated_steps": 3,
+      "batch_sizes": [
+        1,
+        2,
+        4
+      ],
+      "warmup_runs": 10,
+      "measured_runs": 20,
+      "max_model_len": 8192,
+      "gpu_memory_utilization": 0.7,
+      "graph_enabled": true,
+      "prefix_caching": false,
+      "chunked_prefill": false
+    },
+    "fingerprints": {
+      "prompt": "sha256:0544de053857f4b2e7016f0d31539389327c467823f3393d2449d36afaab2276",
+      "constraints": "sha256:f1c3d9b963b93e1cb2820c9e8cfc962e3ee7019aaadf9914b28e55d0f846503e"
+    },
+    "runtime_identities": {
+      "artifact_digest": "sha256:ebb47726a311242685e22cf8a6e8ef1b52ef13a8c6890af711d85002bd562c8e",
+      "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+    },
+    "cases": {
+      "1": {
+        "mean": 97.25741798749999,
+        "p50": 96.961540375,
+        "p90": 99.14959225,
+        "cv_percent": 1.4129979660842489
+      },
+      "2": {
+        "mean": 172.837519375,
+        "p50": 172.674549125,
+        "p90": 175.067752625,
+        "cv_percent": 1.0311616660684684
+      },
+      "4": {
+        "mean": 333.37051387500003,
+        "p50": 333.285773375,
+        "p90": 335.9104466,
+        "cv_percent": 0.6462994068722827
+      }
+    }
+  },
+  "calibration": {
+    "aggregation": "arithmetic_mean_of_run_statistics",
+    "measurements": [
+      {
+        "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e",
+        "hardware": "name, memory.total [MiB], driver_version\nNVIDIA L4, 23034 MiB, 580.178.04",
+        "runtime": {
+          "python": "3.12.3",
+          "torch": "2.13.0+cu130",
+          "cuda": "13.0",
+          "vllm": "0.30.0",
+          "vllm_gr": "0.30.0",
+          "device": "NVIDIA L4",
+          "runner": "v1",
+          "beam_graph_enabled": true,
+          "graph_replay_verified": false
+        },
+        "settings": {
+          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "model": "OpenOneRec/OneRec-1.7B",
+          "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+          "input_tokens_including_sid_begin": 1024,
+          "beam_width": 128,
+          "generated_steps": 3,
+          "batch_sizes": [
+            1,
+            2,
+            4
+          ],
+          "warmup_runs": 10,
+          "measured_runs": 20,
+          "max_model_len": 8192,
+          "gpu_memory_utilization": 0.7,
+          "graph_enabled": true,
+          "prefix_caching": false,
+          "chunked_prefill": false
+        },
+        "fingerprints": {
+          "prompt": "sha256:0544de053857f4b2e7016f0d31539389327c467823f3393d2449d36afaab2276",
+          "constraints": "sha256:f1c3d9b963b93e1cb2820c9e8cfc962e3ee7019aaadf9914b28e55d0f846503e"
+        },
+        "runtime_identities": {
+          "artifact_digest": "sha256:ebb47726a311242685e22cf8a6e8ef1b52ef13a8c6890af711d85002bd562c8e",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "cases": {
+          "1": {
+            "samples_ms": [
+              99.956006,
+              100.096558,
+              98.548226,
+              96.309877,
+              96.508169,
+              96.611862,
+              95.494755,
+              93.579899,
+              95.78924,
+              96.202735,
+              97.981309,
+              100.003877,
+              99.414529,
+              97.200759,
+              96.939954,
+              96.46005,
+              95.147351,
+              95.875052,
+              96.62458,
+              96.049964
+            ],
+            "mean": 97.0397376,
+            "p50": 96.56001549999999,
+            "p90": 99.9607931,
+            "cv_percent": 1.7777086595284641
+          },
+          "2": {
+            "samples_ms": [
+              172.242869,
+              172.210879,
+              175.724605,
+              171.030073,
+              170.80002,
+              172.420061,
+              172.591175,
+              174.503848,
+              170.682946,
+              172.904116,
+              172.870084,
+              170.315399,
+              172.659789,
+              176.028365,
+              172.003085,
+              169.384149,
+              174.395757,
+              173.330926,
+              168.196671,
+              173.516599
+            ],
+            "mean": 172.3905708,
+            "p50": 172.505618,
+            "p90": 174.62592370000002,
+            "cv_percent": 1.116030572915025
+          },
+          "4": {
+            "samples_ms": [
+              330.820052,
+              326.616563,
+              333.249667,
+              330.802123,
+              329.324649,
+              334.864052,
+              331.032988,
+              329.311851,
+              333.2022,
+              332.311398,
+              328.695698,
+              333.568358,
+              335.606422,
+              329.186646,
+              330.982897,
+              333.079351,
+              330.573737,
+              332.629023,
+              332.4573,
+              331.708078
+            ],
+            "mean": 331.50115265,
+            "p50": 331.370533,
+            "p90": 333.69792739999997,
+            "cv_percent": 0.6493718796344901
+          }
+        }
+      },
+      {
+        "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e",
+        "hardware": "name, memory.total [MiB], driver_version\nNVIDIA L4, 23034 MiB, 580.178.04",
+        "runtime": {
+          "python": "3.12.3",
+          "torch": "2.13.0+cu130",
+          "cuda": "13.0",
+          "vllm": "0.30.0",
+          "vllm_gr": "0.30.0",
+          "device": "NVIDIA L4",
+          "runner": "v1",
+          "beam_graph_enabled": true,
+          "graph_replay_verified": false
+        },
+        "settings": {
+          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "model": "OpenOneRec/OneRec-1.7B",
+          "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+          "input_tokens_including_sid_begin": 1024,
+          "beam_width": 128,
+          "generated_steps": 3,
+          "batch_sizes": [
+            1,
+            2,
+            4
+          ],
+          "warmup_runs": 10,
+          "measured_runs": 20,
+          "max_model_len": 8192,
+          "gpu_memory_utilization": 0.7,
+          "graph_enabled": true,
+          "prefix_caching": false,
+          "chunked_prefill": false
+        },
+        "fingerprints": {
+          "prompt": "sha256:0544de053857f4b2e7016f0d31539389327c467823f3393d2449d36afaab2276",
+          "constraints": "sha256:f1c3d9b963b93e1cb2820c9e8cfc962e3ee7019aaadf9914b28e55d0f846503e"
+        },
+        "runtime_identities": {
+          "artifact_digest": "sha256:ebb47726a311242685e22cf8a6e8ef1b52ef13a8c6890af711d85002bd562c8e",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "cases": {
+          "1": {
+            "samples_ms": [
+              97.094386,
+              94.750567,
+              95.516292,
+              95.4036,
+              95.161284,
+              94.645454,
+              92.928489,
+              95.417851,
+              95.205876,
+              96.29338,
+              96.013562,
+              94.099503,
+              95.661426,
+              95.425101,
+              95.354839,
+              95.183264,
+              92.812925,
+              95.053963,
+              94.973682,
+              95.916031
+            ],
+            "mean": 95.14557375,
+            "p50": 95.28035750000001,
+            "p90": 96.04154379999999,
+            "cv_percent": 1.0251869544461258
+          },
+          "2": {
+            "samples_ms": [
+              169.813242,
+              168.472824,
+              170.525618,
+              171.735634,
+              167.789548,
+              168.023475,
+              166.770757,
+              172.90354,
+              167.764478,
+              172.44408,
+              169.553646,
+              168.699279,
+              168.229399,
+              168.629467,
+              170.936856,
+              166.784227,
+              172.615263,
+              167.671776,
+              170.443287,
+              167.654266
+            ],
+            "mean": 169.3730331,
+            "p50": 168.664373,
+            "p90": 172.4611983,
+            "cv_percent": 1.124105228308041
+          },
+          "4": {
+            "samples_ms": [
+              322.903504,
+              328.617788,
+              324.828846,
+              326.278327,
+              325.094402,
+              327.492183,
+              325.90122,
+              326.974603,
+              326.528772,
+              326.547423,
+              323.274103,
+              326.277578,
+              330.336614,
+              325.359087,
+              326.410781,
+              329.311502,
+              325.832137,
+              326.047462,
+              325.748165,
+              328.209078
+            ],
+            "mean": 326.39867875,
+            "p50": 326.27795249999997,
+            "p90": 328.68715940000004,
+            "cv_percent": 0.5399923444389452
+          }
+        }
+      },
+      {
+        "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e",
+        "hardware": "name, memory.total [MiB], driver_version\nNVIDIA L4, 23034 MiB, 580.178.04",
+        "runtime": {
+          "python": "3.12.3",
+          "torch": "2.13.0+cu130",
+          "cuda": "13.0",
+          "vllm": "0.30.0",
+          "vllm_gr": "0.30.0",
+          "device": "NVIDIA L4",
+          "runner": "v1",
+          "beam_graph_enabled": true,
+          "graph_replay_verified": false
+        },
+        "settings": {
+          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "model": "OpenOneRec/OneRec-1.7B",
+          "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+          "input_tokens_including_sid_begin": 1024,
+          "beam_width": 128,
+          "generated_steps": 3,
+          "batch_sizes": [
+            1,
+            2,
+            4
+          ],
+          "warmup_runs": 10,
+          "measured_runs": 20,
+          "max_model_len": 8192,
+          "gpu_memory_utilization": 0.7,
+          "graph_enabled": true,
+          "prefix_caching": false,
+          "chunked_prefill": false
+        },
+        "fingerprints": {
+          "prompt": "sha256:0544de053857f4b2e7016f0d31539389327c467823f3393d2449d36afaab2276",
+          "constraints": "sha256:f1c3d9b963b93e1cb2820c9e8cfc962e3ee7019aaadf9914b28e55d0f846503e"
+        },
+        "runtime_identities": {
+          "artifact_digest": "sha256:ebb47726a311242685e22cf8a6e8ef1b52ef13a8c6890af711d85002bd562c8e",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "cases": {
+          "1": {
+            "samples_ms": [
+              101.663412,
+              100.703047,
+              98.775039,
+              97.460027,
+              96.542105,
+              96.788965,
+              96.73282,
+              95.279199,
+              95.552189,
+              96.397705,
+              98.928821,
+              99.867732,
+              98.885098,
+              97.592587,
+              96.760903,
+              97.059176,
+              97.190535,
+              95.605344,
+              94.896918,
+              96.805886
+            ],
+            "mean": 97.4743754,
+            "p50": 96.932531,
+            "p90": 99.95126350000001,
+            "cv_percent": 1.8123959615236596
+          },
+          "2": {
+            "samples_ms": [
+              170.04643,
+              172.89525,
+              177.699721,
+              172.010762,
+              170.602273,
+              169.807882,
+              173.1556,
+              174.803578,
+              174.413407,
+              171.630822,
+              174.527217,
+              172.76279,
+              172.059245,
+              172.960405,
+              171.715409,
+              170.928628,
+              171.042877,
+              173.514438,
+              169.110678,
+              174.509655
+            ],
+            "mean": 172.50985335000001,
+            "p50": 172.4110175,
+            "p90": 174.5548531,
+            "cv_percent": 1.1651414095021746
+          },
+          "4": {
+            "samples_ms": [
+              332.041256,
+              337.036903,
+              336.101761,
+              339.379674,
+              334.390139,
+              336.625282,
+              334.227967,
+              331.04288,
+              335.106764,
+              334.118077,
+              330.428472,
+              340.774223,
+              335.261436,
+              332.86721,
+              337.77474,
+              339.242124,
+              339.772375,
+              332.054589,
+              339.521925,
+              337.785182
+            ],
+            "mean": 335.77764895,
+            "p50": 335.6815985,
+            "p90": 339.54697,
+            "cv_percent": 0.906921778333287
+          }
+        }
+      },
+      {
+        "commit": "618c7df2085139d50a5b11a0fb76def9596b17fd",
+        "hardware": "name, memory.total [MiB], driver_version\nNVIDIA L4, 23034 MiB, 580.178.04",
+        "runtime": {
+          "python": "3.12.3",
+          "torch": "2.13.0+cu130",
+          "cuda": "13.0",
+          "vllm": "0.30.0",
+          "vllm_gr": "0.30.0",
+          "device": "NVIDIA L4",
+          "runner": "v1",
+          "beam_graph_enabled": true,
+          "graph_replay_verified": false
+        },
+        "settings": {
+          "benchmark_driver_sha256": "1a2edc944cb0a51aaf4bcbbda8651c76ae0f47c01cd14b5c598a257aea1665cb",
+          "model": "OpenOneRec/OneRec-1.7B",
+          "revision": "cc4d0b5b7294ecf75e40be1c77fa6b7d284bb84b",
+          "input_tokens_including_sid_begin": 1024,
+          "beam_width": 128,
+          "generated_steps": 3,
+          "batch_sizes": [
+            1,
+            2,
+            4
+          ],
+          "warmup_runs": 10,
+          "measured_runs": 20,
+          "max_model_len": 8192,
+          "gpu_memory_utilization": 0.7,
+          "graph_enabled": true,
+          "prefix_caching": false,
+          "chunked_prefill": false
+        },
+        "fingerprints": {
+          "prompt": "sha256:0544de053857f4b2e7016f0d31539389327c467823f3393d2449d36afaab2276",
+          "constraints": "sha256:f1c3d9b963b93e1cb2820c9e8cfc962e3ee7019aaadf9914b28e55d0f846503e"
+        },
+        "runtime_identities": {
+          "artifact_digest": "sha256:ebb47726a311242685e22cf8a6e8ef1b52ef13a8c6890af711d85002bd562c8e",
+          "tokenizer_digest": "sha256:fc1a1519ffec0c8606438ff011ef76ad3be32e0e0cf17c4f2079d0e4125dbe78"
+        },
+        "cases": {
+          "1": {
+            "samples_ms": [
+              102.186383,
+              101.269392,
+              100.224359,
+              98.784276,
+              98.398607,
+              98.742295,
+              98.703304,
+              98.696805,
+              98.297525,
+              99.362019,
+              99.723138,
+              100.575366,
+              99.964673,
+              99.520362,
+              99.337389,
+              98.809126,
+              98.610022,
+              98.359526,
+              98.228663,
+              99.606474
+            ],
+            "mean": 99.3699852,
+            "p50": 99.07325750000001,
+            "p90": 100.6447686,
+            "cv_percent": 1.0367002888387464
+          },
+          "2": {
+            "samples_ms": [
+              176.471297,
+              178.622146,
+              177.04295,
+              177.213995,
+              177.534288,
+              176.652611,
+              175.293279,
+              176.940108,
+              176.60838,
+              173.132763,
+              179.12249,
+              177.601676,
+              176.600384,
+              176.400169,
+              177.673177,
+              177.518414,
+              178.69104,
+              176.765497,
+              178.456315,
+              177.191426
+            ],
+            "mean": 177.07662025,
+            "p50": 177.117188,
+            "p90": 178.62903539999996,
+            "cv_percent": 0.7193694535486327
+          },
+          "4": {
+            "samples_ms": [
+              337.576034,
+              338.574397,
+              339.800904,
+              339.1609,
+              340.868918,
+              340.723155,
+              338.936234,
+              339.082837,
+              337.298568,
+              338.603948,
+              339.857286,
+              338.922564,
+              342.405651,
+              339.825115,
+              337.952812,
+              339.945298,
+              339.961738,
+              340.402618,
+              344.560121,
+              341.632405
+            ],
+            "mean": 339.80457515,
+            "p50": 339.8130095,
+            "p90": 341.7097296,
+            "cv_percent": 0.48891162508240843
+          }
+        }
+      }
+    ]
+  },
+  "source": {
+    "selection": "Equal arithmetic mean of per-run mean, p50 and p90 across four complete L4 measurements; original samples are retained per run.",
+    "comment_url": "https://github.com/vllm-project/vllm-gr/pull/896#issuecomment-7382188270",
+    "calibration_runs": [
+      {
+        "build_url": "https://buildkite.com/vllm/vllm-gr/builds/124",
+        "job_id": "01a23c23-31f2-4103-a3a3-19000a2e0d18",
+        "attempt": 1,
+        "artifact_id": "01a23c2b-01ab-453b-9b19-381db29019c2",
+        "artifact_path": "v1_performance_results/result_OneRec-1.7B_beam_v1_performance_1796305546402873753.json",
+        "artifact_url": "https://buildkite.com/organizations/vllm/pipelines/vllm-gr/builds/124/jobs/01a23c23-31f2-4103-a3a3-19000a2e0d18/artifacts/01a23c2b-01ab-453b-9b19-381db29019c2",
+        "artifact_sha256": "1e775f951baaa7ff394f9e00b8d90ea6cd4dc72cc137ecc9abe88c93ea089748",
+        "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e"
+      },
+      {
+        "build_url": "https://buildkite.com/vllm/vllm-gr/builds/124",
+        "job_id": "01a23c42-c142-4d18-b659-21410a1af093",
+        "attempt": 2,
+        "artifact_id": "01a23c56-a907-4489-ad91-287b71d4d4f0",
+        "artifact_path": "v1_performance_results/result_OneRec-1.7B_beam_v1_performance_1796308400057707675.json",
+        "artifact_url": "https://buildkite.com/organizations/vllm/pipelines/vllm-gr/builds/124/jobs/01a23c42-c142-4d18-b659-21410a1af093/artifacts/01a23c56-a907-4489-ad91-287b71d4d4f0",
+        "artifact_sha256": "3ca73c8a9822fb8d4587e1f56759fee8516681892f9fb3a60f0bce3356688d03",
+        "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e"
+      },
+      {
+        "build_url": "https://buildkite.com/vllm/vllm-gr/builds/124",
+        "job_id": "01a23c57-40bc-4182-9417-1ce09f69f4a4",
+        "attempt": 3,
+        "artifact_id": "01a23c5e-ec3a-4270-8090-92dfd1eaf995",
+        "artifact_path": "v1_performance_results/result_OneRec-1.7B_beam_v1_performance_1796308948219508098.json",
+        "artifact_url": "https://buildkite.com/organizations/vllm/pipelines/vllm-gr/builds/124/jobs/01a23c57-40bc-4182-9417-1ce09f69f4a4/artifacts/01a23c5e-ec3a-4270-8090-92dfd1eaf995",
+        "artifact_sha256": "115d51bc1835520e4dda57c52f36e6a3142c08714682a9813ebf264284f9e9d2",
+        "commit": "8ce845d9fd203bc67e4995821a12ac109213df5e"
+      },
+      {
+        "build_url": "https://buildkite.com/vllm/vllm-gr/builds/129",
+        "job_id": "01a23ef8-1ed7-4254-840e-5e82acb1f341",
+        "artifact_id": "01a23efc-18a9-45a3-ba86-d9d6a228411a",
+        "artifact_path": "v1_performance_results/result_OneRec-1.7B_beam_v1_performance_1796352803511295272.json",
+        "artifact_url": "https://buildkite.com/organizations/vllm/pipelines/vllm-gr/builds/129/jobs/01a23ef8-1ed7-4254-840e-5e82acb1f341/artifacts/01a23efc-18a9-45a3-ba86-d9d6a228411a",
+        "artifact_sha256": "446288eb97f7635d1d9358e7542e05b63eab00d91d5577c212ba027989af2f76",
+        "attempt": 1,
+        "commit": "618c7df2085139d50a5b11a0fb76def9596b17fd"
+      }
+    ]
+  }
+}

@@ -17,9 +17,9 @@ or download the snapshot. On CUDA, use the default backend.
 python examples/offline_inference/beam_search/quickstart.py --model "$ONEREC_MODEL"
 ```
 
-On Ascend, add `--constraint-backend npu --execution eager`. The script uses
-ModelRunner V1 on Ascend and defaults to V2 on CUDA. See
-[ModelRunner selection](../../README.md#choose-a-modelrunner) for the CUDA override.
+On Ascend, add `--constraint-backend npu --execution eager` to use ModelRunner V1.
+On CUDA the script inherits automatic
+[ModelRunner selection](../../README.md#choose-a-modelrunner).
 
 The default prompt is `Recommend the next video.` The script prints
 `request=0 returned_beams=128` for the first request, followed by the five
@@ -113,9 +113,8 @@ beam_search()
   -> release the session
 ```
 
-Execution mode is selected when the engine is initialized. Native non-Beam
-inference remains available in ordinary engine configurations; do not mix it
-with an active V1 Beam session.
+Execution mode is selected when the engine is initialized. Keep other
+inference requests separate from an active V1 Beam session.
 
 ### Current restrictions
 
@@ -180,9 +179,19 @@ belong to `offline_beam_search.py`. Library defaults can differ.
 | Parameter | Example value | How the example sets it |
 | --- | --- | --- |
 | `beam_graph_enabled` | `true` on CUDA | On Ascend, `--execution graph` enables Beam graphs and `--execution eager` disables them. CUDA ignores this flag. |
+| `enable_radix_topk` | `false` | Library default; configure `gr.enable_radix_topk` to enable Radix selection on CUDA. |
 | `worker_decision` | `true` | The script enables Beam selection on the Worker. |
 | `beam_width` | `[128, 128, 128]` | `--beam-width` sets both the engine capacity and the request width. |
 | `max_decode_steps` | `3` | `--generated-steps` sets the effective token count. The three-layer Constraint Table requires `3`. |
+
+Set `gr.enable_radix_topk: true` to use Radix for fixed-width CUDA Decode
+with the engine's configured beam and candidate widths. Selection replays a
+CUDA graph on compatible workspace rows captured at startup and runs eagerly
+when a compatible graph is unavailable.
+If selection capture reports a recoverable CUDA refusal after eager warmup,
+startup verifies that capture has ended and the device synchronizes, then uses
+eager Radix for that row. V2 teardown clears selection graphs after its drain
+checks while retaining workspace tensors for subsequent serving capture.
 
 With `gr.constraint_mode: none` and `gr.constraint_table: null`, one engine can
 accept per-request effective lengths from `1` through its configured
@@ -441,7 +450,7 @@ On a configured Ascend server, run the opt-in public-API regression:
 ```bash
 VLLM_GR_TEST_MODEL=/path/to/OneRec_Qwen3_1.7B \
   python -m pytest --run-slow -s -v --tb=short \
-  tests/st/test_onerec_v1_npu_e2e.py::test_onerec_v1_npu_graph_shape_switch
+  tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
 ```
 
 This test uses W=8, N=3 and a small catalog, loads eager, native-without-Beam-FULL
@@ -473,7 +482,7 @@ Run the strict padded comparison explicitly:
 VLLM_GR_TEST_MODEL=/path/to/OneRec_Qwen3_1.7B \
 VLLM_GR_TEST_PADDED_PREFILL=1 \
   python -m pytest --run-slow -s -v --tb=short \
-  tests/st/test_onerec_v1_npu_e2e.py::test_onerec_v1_npu_graph_shape_switch
+  tests/e2e/test_onerec_public_api_npu.py::test_onerec_npu_graph_shape_switch
 ```
 
 The padded test sets `gr.prefill_token_buckets: [384]`.
@@ -572,7 +581,8 @@ The first stage requires `K_1=W_1`. Each later stage must satisfy
 up to 1024; current constraint-table operators cap K at 256.
 
 An explicit `per_parent_beam_widths` overrides the startup
-`constraint_table.candidate_width`, subject to backend `max_top_k` capacity.
+`gr.beam_candidate_width` (resolved from `gr.candidate_width`), subject to
+backend `max_top_k` capacity.
 Without it, existing behavior and startup configuration restrictions remain.
 Each configured per-parent K is an upper bound: the shared execution policy uses
 `min(K, W_out)` candidates per parent because no parent can supply more than

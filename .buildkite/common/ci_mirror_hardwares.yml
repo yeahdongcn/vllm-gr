@@ -2,6 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 
 mirror_hardwares:
+  a2b3_npu_1:
+    agents:
+      queue: ascend-a2b3
+      resource_class: npu-1
+    plugins:
+      - kubernetes:
+          podSpec:
+            containers:
+              - image: "${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-repo}:vllm-gr-npu-${BUILDKITE_COMMIT?}-a2"
+
+  # Isolated L4 pool. The read-only Hugging Face token is injected as
+  # VLLM_CI_HF_TOKEN. upload_pipeline.py exports it as HF_TOKEN after Buildkite
+  # merges build-level environment variables. This preset has no shared host cache.
   l4_1:
     agents:
       queue: l4-k8s
@@ -22,16 +35,29 @@ mirror_hardwares:
               cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
               karpenter.sh/do-not-disrupt: "true"
           podSpec:
+            hostNetwork: false
+            automountServiceAccountToken: false
+            securityContext:
+              seccompProfile:
+                type: RuntimeDefault
             priorityClassName: ci
-            serviceAccountName: buildkite-gpu-jobs
+            serviceAccountName: l4-job
             tolerations:
               - key: nvidia.com/gpu
                 operator: Exists
                 effect: NoSchedule
             nodeSelector:
-              vllm.ci/gpu-pool: l4x4
+              vllm.ai/ci-pool: l4-isolated
             containers:
               - image: "${VLLM_GR_CI_IMAGE_REPOSITORY:-public.ecr.aws/q9t5s3a7/vllm-ci-test-repo}:vllm-gr-${BUILDKITE_COMMIT?}"
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  capabilities:
+                    drop:
+                      - ALL
+                    add:
+                      - IPC_LOCK
+                      - SYS_RESOURCE
                 resources:
                   limits:
                     nvidia.com/gpu: 1
@@ -42,6 +68,12 @@ mirror_hardwares:
                 volumeMounts:
                   - name: devshm
                     mountPath: /dev/shm
+                env:
+                  - name: VLLM_CI_HF_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: hf-readonly-token
+                        key: token
             volumes:
               - name: devshm
                 emptyDir:

@@ -87,7 +87,7 @@ def test_stage_specialization_preserves_multi_trie_roots():
     assert table.root_offsets.tolist() == [0, 3, 12]
     assert (table.metadata.max_prefix1_degree, table.metadata.max_prefix2_degree) == (5, 2)
     backend, _ = _upload_cuda_backend(table, device=torch.device("cuda"), max_top_k=4, max_rows=2)
-    backend._mark_ready()
+    backend.mark_ready()
     logits = torch.arange(32, dtype=torch.bfloat16, device="cuda").reshape(2, 16)
     metadata = ConstraintMetadata(
         torch.tensor([[1, 2, 0]] * 2, dtype=torch.int32, device="cuda"),
@@ -119,7 +119,7 @@ def test_stage_specialization_preserves_multi_trie_roots():
 
 
 def _stage_tries(prefix1_degree=5, trie_count=2):
-    from tests.constraints.test_multi_trie import DIGEST, ToyTokenizer
+    from tests.constraints.test_multi_catalog import DIGEST, ToyTokenizer
     from vllm_gr.constraints.artifact_compiler import ConstraintTableArtifactCompiler
     from vllm_gr.constraints.json_compiler import compile_relations_json
 
@@ -149,7 +149,7 @@ def test_stage_warmup_covers_request_variants(
         max_top_k=max_top_k,
         max_rows=4,
     )
-    backend._mark_ready()
+    backend.mark_ready()
     # Start with no in-process specialization cache, even after another test
     # has used the same table capacities. Disk-cache hits still enter JIT.
     _stage_topk_kernel.device_caches[torch.accelerator.current_device_index()][0].clear()

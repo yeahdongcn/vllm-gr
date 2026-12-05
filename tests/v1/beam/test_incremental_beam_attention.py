@@ -9,9 +9,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-    BeamAttentionMetadata,
-    BeamAttentionMetadataBuilder,
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    CudaBeamAttentionMetadata as BeamAttentionMetadata,
+)
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    CudaBeamAttentionMetadataBuilder,
 )
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 from vllm_gr.v1.beam.attention_context import BeamAttentionContext
@@ -162,7 +164,7 @@ def test_incremental_metadata_builder_uses_active_session_contract() -> None:
     # Build a minimal metadata builder using our 8ffc23d API
 
     # Create a minimal builder instance
-    builder = object.__new__(BeamAttentionMetadataBuilder)
+    builder = object.__new__(CudaBeamAttentionMetadataBuilder)
     builder.vllm_config = SimpleNamespace(speculative_config=None)
     builder.device = torch.device("cpu")
     builder.block_size = block_size
@@ -173,8 +175,6 @@ def test_incremental_metadata_builder_uses_active_session_contract() -> None:
     builder.max_num_splits = 0
     builder.num_heads_q = 4
     builder.num_kv_heads = 2
-    builder._is_cuda = True
-    builder._is_npu = False
     builder._fixed_buffers = False  # no pre-allocated buffers in test harness
     builder.npu_causal_atten_mask = None
 

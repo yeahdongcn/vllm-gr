@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import torch
 import triton
 import triton.language as tl
@@ -18,6 +20,7 @@ from vllm_gr.constraints.scoring import INVALID_LOGIT
 # Constraint-table kernels retain their independent output capacity.
 MAX_TOP_K = MAX_CONSTRAINT_CANDIDATE_WIDTH
 MAX_SORT_BLOCK = 65536
+CONSTRAINED_SLICE_ALIGNMENT = 2048
 
 
 def validate_cuda_sort_capacity(
@@ -49,24 +52,8 @@ def validate_cuda_sort_capacity(
             )
 
 
-@triton.jit(
-    do_not_specialize=[
-        "logits_vocab_size",
-        "table_vocab_size",
-        "vocab_offset",
-        "pair_count",
-        "first_count",
-        "prefix1_value_count",
-        "prefix2_value_count",
-        "logits_row_stride",
-        "logits_vocab_stride",
-        "prefix_stride",
-        "temperature_count",
-        "top_k",
-    ]
-)
-def _fused_topk_kernel(
-    logits,
+@triton.jit
+def _lookup_constraint_tokens(
     prefixes,
     trie_ids,
     first_offsets,
@@ -76,39 +63,15 @@ def _fused_topk_kernel(
     pair_keys,
     prefix2_offsets,
     prefix2_values,
-    temperatures,
-    output_ids,
-    output_logprobs,
-    output_wire_logprobs,
-    output_valid_mask,
-    valid_counts,
-    prefill_status,
-    prefill_payload,
-    logits_vocab_size,
+    row,
+    prefix_stride,
     table_vocab_size,
-    vocab_offset,
     pair_count,
     first_count,
-    prefix1_value_count,
-    prefix2_value_count,
-    logits_row_stride,
-    logits_vocab_stride,
-    prefix_stride,
-    temperature_count,
-    top_k,
-    WRITE_WIRE_LOGPROBS: tl.constexpr,
-    PACK_PREFILL_RESULT: tl.constexpr,
+    step,
     TRIE_COUNT: tl.constexpr,
-    step: tl.constexpr,
-    device_step,
-    DEVICE_STEP: tl.constexpr,
     BLOCK: tl.constexpr,
-    OUTPUT_BLOCK: tl.constexpr,
-    WINDOW_BLOCK: tl.constexpr,
 ):
-    if DEVICE_STEP:
-        step = tl.minimum(tl.maximum(tl.load(device_step), 0), 2)
-    row = tl.program_id(0)
     offsets = tl.arange(0, BLOCK)
     begin = tl.full((), 0, tl.int64)
     degree = tl.cast(first_count, tl.int64)
@@ -168,15 +131,206 @@ def _fused_topk_kernel(
         token = tl.load(prefix1_values + begin + offsets, mask=candidate_mask, other=0)
     else:
         token = tl.load(prefix2_values + begin + offsets, mask=candidate_mask, other=0)
+    return offsets, begin, degree, token, candidate_mask
+
+
+@triton.jit
+def _accumulate_window_lse(value, valid, maximum, total):
+    updated = tl.maximum(maximum, tl.max(value, axis=0))
+    # Use a finite reference for an all-minus-infinity prefix. Both the old
+    # state and these logits then contribute zero without evaluating inf - inf.
+    reference = tl.where(updated == -float("inf"), 0.0, updated)
+    old = total * tl.where(maximum == -float("inf"), 0.0, tl.exp(maximum - reference))
+    return updated, old + tl.sum(tl.where(valid, tl.exp(value - reference), 0.0), axis=0)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "start",
+        "cols",
+        "vocab_size",
+        "vocab_offset",
+        "pair_count",
+        "first_count",
+        "temperature_count",
+    ]
+)
+def _stream_constraint_logits_kernel(
+    logits,
+    candidate_logits,
+    denominator_stats,
+    prefixes,
+    trie_ids,
+    first_offsets,
+    first_ids,
+    prefix1_offsets,
+    prefix1_values,
+    pair_keys,
+    prefix2_offsets,
+    prefix2_values,
+    temperatures,
+    device_step,
+    start,
+    cols,
+    vocab_size,
+    vocab_offset,
+    prefix_stride: tl.constexpr,
+    candidate_stride: tl.constexpr,
+    table_vocab_size: tl.constexpr,
+    pair_count,
+    first_count,
+    temperature_count,
+    TRIE_COUNT: tl.constexpr,
+    step: tl.constexpr,
+    DEVICE_STEP: tl.constexpr,
+    BLOCK: tl.constexpr,
+    WINDOW_BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if DEVICE_STEP:
+        step = tl.minimum(tl.maximum(tl.load(device_step), 0), 2)
+    offsets, begin, degree, token, candidate_mask = _lookup_constraint_tokens(
+        prefixes,
+        trie_ids,
+        first_offsets,
+        first_ids,
+        prefix1_offsets,
+        prefix1_values,
+        pair_keys,
+        prefix2_offsets,
+        prefix2_values,
+        row,
+        prefix_stride,
+        table_vocab_size,
+        pair_count,
+        first_count,
+        step,
+        TRIE_COUNT,
+        BLOCK,
+    )
+    local = token.to(tl.int64) - vocab_offset
+    candidate_mask &= (local >= 0) & (local < vocab_size)
+    in_block = candidate_mask & (local >= start) & (local < start + cols)
+    values = tl.load(logits + row * cols + local - start, mask=in_block, other=0)
+    tl.store(candidate_logits + row * candidate_stride + offsets, values, mask=in_block)
+    temperature_index = tl.where(temperature_count == 1, 0, row)
+    temperature = tl.load(temperatures + temperature_index, mask=temperature_count > 0, other=1.0)
+    temperature = tl.where(temperature == 0.0, 1.0, temperature)
+    maximum = tl.load(denominator_stats + row * 2, mask=start > 0, other=-float("inf"))
+    total = tl.load(denominator_stats + row * 2 + 1, mask=start > 0, other=0.0)
+    if tl.sum(candidate_mask.to(tl.int32), axis=0) > 0:
+        window_offsets = tl.arange(0, WINDOW_BLOCK)
+        for chunk in tl.range(0, tl.cdiv(cols, WINDOW_BLOCK)):
+            index = chunk * WINDOW_BLOCK + window_offsets
+            valid = index < cols
+            value = tl.load(logits + row * cols + index, mask=valid, other=-float("inf")).to(
+                tl.float32
+            )
+            value = value / temperature
+            maximum, total = _accumulate_window_lse(value, valid, maximum, total)
+    tl.store(denominator_stats + row * 2, maximum)
+    tl.store(denominator_stats + row * 2 + 1, total)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "logits_vocab_size",
+        "table_vocab_size",
+        "vocab_offset",
+        "pair_count",
+        "first_count",
+        "prefix1_value_count",
+        "prefix2_value_count",
+        "logits_row_stride",
+        "logits_vocab_stride",
+        "prefix_stride",
+        "temperature_count",
+        "top_k",
+    ]
+)
+def _fused_topk_kernel(
+    logits,
+    candidate_logits,
+    denominator_stats,
+    prefixes,
+    trie_ids,
+    first_offsets,
+    first_ids,
+    prefix1_offsets,
+    prefix1_values,
+    pair_keys,
+    prefix2_offsets,
+    prefix2_values,
+    temperatures,
+    output_ids,
+    output_logprobs,
+    output_wire_logprobs,
+    output_valid_mask,
+    valid_counts,
+    prefill_status,
+    prefill_payload,
+    logits_vocab_size,
+    table_vocab_size,
+    vocab_offset,
+    pair_count,
+    first_count,
+    prefix1_value_count,
+    prefix2_value_count,
+    logits_row_stride,
+    logits_vocab_stride,
+    candidate_row_stride,
+    prefix_stride,
+    temperature_count,
+    top_k,
+    WRITE_WIRE_LOGPROBS: tl.constexpr,
+    PACK_PREFILL_RESULT: tl.constexpr,
+    TRIE_COUNT: tl.constexpr,
+    step: tl.constexpr,
+    device_step,
+    DEVICE_STEP: tl.constexpr,
+    PRECOMPUTED: tl.constexpr,
+    BLOCK: tl.constexpr,
+    OUTPUT_BLOCK: tl.constexpr,
+    WINDOW_BLOCK: tl.constexpr,
+):
+    if DEVICE_STEP:
+        step = tl.minimum(tl.maximum(tl.load(device_step), 0), 2)
+    row = tl.program_id(0)
+    offsets, begin, degree, token, candidate_mask = _lookup_constraint_tokens(
+        prefixes,
+        trie_ids,
+        first_offsets,
+        first_ids,
+        prefix1_offsets,
+        prefix1_values,
+        pair_keys,
+        prefix2_offsets,
+        prefix2_values,
+        row,
+        prefix_stride,
+        table_vocab_size,
+        pair_count,
+        first_count,
+        step,
+        TRIE_COUNT,
+        BLOCK,
+    )
     local_token = token.to(tl.int64) - vocab_offset
     token_in_window = (local_token >= 0) & (local_token < logits_vocab_size)
     candidate_mask = candidate_mask & token_in_window
     valid_degree = tl.sum(candidate_mask, axis=0)
-    score = tl.load(
-        logits + row * logits_row_stride + local_token * logits_vocab_stride,
-        mask=candidate_mask,
-        other=-float("inf"),
-    ).to(tl.float32)
+    if PRECOMPUTED:
+        score = tl.load(
+            candidate_logits + row * candidate_row_stride + offsets,
+            mask=candidate_mask,
+            other=-float("inf"),
+        ).to(tl.float32)
+    else:
+        score = tl.load(
+            logits + row * logits_row_stride + local_token * logits_vocab_stride,
+            mask=candidate_mask,
+            other=-float("inf"),
+        ).to(tl.float32)
     temperature_index = tl.where(temperature_count == 1, 0, row)
     temperature = tl.load(
         temperatures + temperature_index,
@@ -195,7 +349,15 @@ def _fused_topk_kernel(
     # reduction: a running max rescales the running exp-sum, so every window
     # element is loaded and divided exactly once instead of once per pass.
     full_denominator = 0.0
-    if valid_degree > 0:
+    if PRECOMPUTED:
+        window_max = tl.load(denominator_stats + row * 2)
+        window_sum = tl.load(denominator_stats + row * 2 + 1)
+        full_denominator = tl.where(
+            window_max != -float("inf"),
+            window_max + tl.log(window_sum),
+            0.0,
+        )
+    elif valid_degree > 0:
         window_offsets = tl.arange(0, WINDOW_BLOCK)
         n_chunks = tl.cdiv(logits_vocab_size, WINDOW_BLOCK)
         window_max = tl.full((), -float("inf"), tl.float32)
@@ -212,24 +374,7 @@ def _fused_topk_kernel(
             # NaN logits intentionally stay NaN: they propagate through the
             # running exp-sum into a NaN logsumexp, surfacing the engine's
             # protocol error (beam_device_error) exactly as +inf logits do.
-            chunk_max = tl.max(v, axis=0)
-            new_max = tl.maximum(window_max, chunk_max)
-            # A leading all -inf chunk must not inject NaN into the running
-            # exp-sum: exp(-inf - -inf) is NaN, so mask it out (an all -inf
-            # window is detected by the final ``window_max`` guard anyway).
-            window_sum = window_sum * tl.where(
-                window_max == -float("inf"),
-                0.0,
-                tl.exp(window_max - new_max),
-            ) + tl.sum(
-                tl.where(
-                    mask & (new_max != -float("inf")),
-                    tl.exp(v - new_max),
-                    0.0,
-                ),
-                axis=0,
-            )
-            window_max = new_max
+            window_max, window_sum = _accumulate_window_lse(v, mask, window_max, window_sum)
         full_denominator = tl.where(
             window_max != -float("inf"),
             window_max + tl.log(window_sum),
@@ -587,6 +732,7 @@ def _stage_topk_kernel(
             prefix2_value_count,
             logits_row_stride,
             logits_vocab_stride,
+            0,  # Unused streamed candidate row stride.
             prefix_stride,
             temperature_count,
             top_k,
@@ -596,6 +742,7 @@ def _stage_topk_kernel(
             step=0,
             device_step=None,
             DEVICE_STEP=False,
+            PRECOMPUTED=False,
             BLOCK=BLOCKS[0],
             OUTPUT_BLOCK=OUTPUT_BLOCK,
             WINDOW_BLOCK=WINDOW_BLOCK,
@@ -612,6 +759,7 @@ def _stage_topk_kernel(
             prefix2_value_count,
             logits_row_stride,
             logits_vocab_stride,
+            0,  # Unused streamed candidate row stride.
             prefix_stride,
             temperature_count,
             top_k,
@@ -621,6 +769,7 @@ def _stage_topk_kernel(
             step=1,
             device_step=None,
             DEVICE_STEP=False,
+            PRECOMPUTED=False,
             BLOCK=BLOCKS[1],
             OUTPUT_BLOCK=OUTPUT_BLOCK,
             WINDOW_BLOCK=WINDOW_BLOCK,
@@ -637,6 +786,7 @@ def _stage_topk_kernel(
             prefix2_value_count,
             logits_row_stride,
             logits_vocab_stride,
+            0,  # Unused streamed candidate row stride.
             prefix_stride,
             temperature_count,
             top_k,
@@ -646,6 +796,7 @@ def _stage_topk_kernel(
             step=2,
             device_step=None,
             DEVICE_STEP=False,
+            PRECOMPUTED=False,
             BLOCK=BLOCKS[2],
             OUTPUT_BLOCK=OUTPUT_BLOCK,
             WINDOW_BLOCK=WINDOW_BLOCK,
@@ -680,11 +831,20 @@ def _launch_rec_constrained_topk_cuda_out(
     table_vocab_size: int,
     trie_ids: torch.Tensor | None = None,
     first_token_offsets: torch.Tensor | None = None,
+    candidate_logits: torch.Tensor | None = None,
+    denominator_stats: torch.Tensor | None = None,
+    logits_vocab_size_override: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if (candidate_logits is None) != (denominator_stats is None):
+        raise ValueError("streamed candidates and denominator stats must be supplied together")
     if stage_blocks is not None:
+        if candidate_logits is not None:
+            raise ValueError("streamed candidates cannot use stage-specialized full logits")
         _stage_topk_kernel[(rows,)](
             (
                 logits,
+                logits,  # Unused candidate logits in this specialization.
+                logits,  # Unused denominator stats.
                 flat_prefixes,
                 trie_ids if trie_ids is not None else flat_prefixes,
                 first_token_offsets if first_token_offsets is not None else prefix1_offsets,
@@ -721,12 +881,14 @@ def _launch_rec_constrained_topk_cuda_out(
             TRIE_COUNT=1 if first_token_offsets is None else first_token_offsets.numel() - 1,
             BLOCKS=stage_blocks,
             OUTPUT_BLOCK=triton.next_power_of_2(top_k),
-            WINDOW_BLOCK=2048,
+            WINDOW_BLOCK=CONSTRAINED_SLICE_ALIGNMENT,
             num_warps=8 if block >= 2048 else 4,
         )
         return out_token_ids, out_logprobs, out_valid_mask, out_valid_counts
     _fused_topk_kernel[(rows,)](
         logits,
+        candidate_logits if candidate_logits is not None else logits,
+        denominator_stats if denominator_stats is not None else logits,
         flat_prefixes,
         trie_ids if trie_ids is not None else flat_prefixes,
         first_token_offsets if first_token_offsets is not None else prefix1_offsets,
@@ -744,7 +906,9 @@ def _launch_rec_constrained_topk_cuda_out(
         out_valid_counts,
         out_prefill_status if out_prefill_status is not None else out_valid_counts,
         out_prefill_payload if out_prefill_payload is not None else out_token_ids,
-        logits_vocab_size=logits.shape[1],
+        logits_vocab_size=(
+            logits.shape[1] if logits_vocab_size_override is None else logits_vocab_size_override
+        ),
         table_vocab_size=table_vocab_size,
         vocab_offset=vocab_offset,
         pair_count=prefix1_pair_keys.numel(),
@@ -753,6 +917,7 @@ def _launch_rec_constrained_topk_cuda_out(
         prefix2_value_count=prefix2_values.numel(),
         logits_row_stride=logits.stride(0),
         logits_vocab_stride=logits.stride(1),
+        candidate_row_stride=0 if candidate_logits is None else candidate_logits.stride(0),
         prefix_stride=flat_prefixes.shape[1],
         temperature_count=temperatures.numel(),
         top_k=top_k,
@@ -762,12 +927,92 @@ def _launch_rec_constrained_topk_cuda_out(
         step=current_step,
         device_step=device_step,
         DEVICE_STEP=device_step is not None,
+        PRECOMPUTED=candidate_logits is not None and denominator_stats is not None,
         BLOCK=block,
         OUTPUT_BLOCK=triton.next_power_of_2(top_k),
-        WINDOW_BLOCK=2048,
+        WINDOW_BLOCK=CONSTRAINED_SLICE_ALIGNMENT,
         num_warps=8 if block >= 2048 else 4,
     )
     return out_token_ids, out_logprobs, out_valid_mask, out_valid_counts
+
+
+def select_constrained_slices_cuda_out(
+    tiles: Iterable[tuple[int, torch.Tensor]],
+    prefixes: torch.Tensor,
+    tables: tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
+    ],
+    temperatures: torch.Tensor,
+    current_step: int,
+    top_k: int,
+    outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    candidate_logits: torch.Tensor,
+    denominator_stats: torch.Tensor,
+    vocab_offset: int,
+    vocab_size: int,
+    table_vocab_size: int,
+    device_step: torch.Tensor | None,
+    trie_ids: torch.Tensor | None = None,
+    first_token_offsets: torch.Tensor | None = None,
+) -> None:
+    """Consume contiguous, window-relative logits tiles in order before their reuse."""
+    first_ids, first_offsets, _, pair_keys, _, _ = tables
+    rows, block = candidate_logits.shape
+    num_warps = 8 if block >= 2048 else 4
+    trie_count = 1 if first_token_offsets is None else first_token_offsets.numel() - 1
+    last_tile = None
+    for start, tile in tiles:
+        last_tile = tile
+        _stream_constraint_logits_kernel[(rows,)](
+            tile,
+            candidate_logits,
+            denominator_stats,
+            prefixes,
+            trie_ids if trie_ids is not None else prefixes,
+            first_token_offsets if first_token_offsets is not None else first_offsets,
+            *tables,
+            temperatures,
+            device_step if device_step is not None else prefixes,
+            start,
+            tile.shape[1],
+            vocab_size,
+            vocab_offset,
+            prefix_stride=prefixes.stride(0),
+            candidate_stride=candidate_logits.stride(0),
+            table_vocab_size=table_vocab_size,
+            pair_count=pair_keys.numel(),
+            first_count=first_ids.numel(),
+            temperature_count=temperatures.numel(),
+            TRIE_COUNT=trie_count,
+            step=current_step,
+            DEVICE_STEP=device_step is not None,
+            BLOCK=block,
+            WINDOW_BLOCK=CONSTRAINED_SLICE_ALIGNMENT,
+            num_warps=num_warps,
+        )
+    if last_tile is None:
+        raise ValueError("streaming constrained Top-K requires at least one logits tile")
+    _launch_rec_constrained_topk_cuda_out(
+        last_tile,
+        *tables,
+        temperatures,
+        current_step,
+        top_k,
+        *outputs,
+        vocab_offset,
+        None,
+        device_step=device_step,
+        rows=rows,
+        block=block,
+        flat_prefixes=prefixes,
+        table_vocab_size=table_vocab_size,
+        trie_ids=trie_ids,
+        first_token_offsets=first_token_offsets,
+        candidate_logits=candidate_logits,
+        denominator_stats=denominator_stats,
+        logits_vocab_size_override=vocab_size,
+    )
 
 
 def rec_constrained_topk_cuda_out(
@@ -1032,10 +1277,12 @@ def rec_constrained_topk_cuda(
 
 
 __all__ = [
+    "CONSTRAINED_SLICE_ALIGNMENT",
     "INVALID_LOGIT",
     "MAX_SORT_BLOCK",
     "MAX_TOP_K",
     "validate_cuda_sort_capacity",
     "rec_constrained_topk_cuda",
     "rec_constrained_topk_cuda_out",
+    "select_constrained_slices_cuda_out",
 ]

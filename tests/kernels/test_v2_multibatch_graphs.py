@@ -158,7 +158,7 @@ def test_model_reload_retries_a_refused_decode_shape(monkeypatch: pytest.MonkeyP
         fresh, _ = _upload_cuda_backend(
             make_table(), device=kwargs["device"], max_top_k=4, max_rows=32
         )
-        fresh._mark_ready()
+        fresh.mark_ready()
         return fresh
 
     monkeypatch.setattr("vllm_gr.constraints.loader.load_constraint_backend", load_table)

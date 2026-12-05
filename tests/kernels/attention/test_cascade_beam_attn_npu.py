@@ -19,9 +19,8 @@ the scenarios the GPU test covers, minus the exclusions noted below.
 Differences from the GPU test, all forced by the hardware:
 
   * Reference uses plain fp32 softmax instead of flash-attention.
-  * ``fa_version`` and ``soft_cap`` axes are dropped: the NPU path fixes
-    ``vllm_flash_attn_version = 0`` and never forwards ``logits_soft_cap``
-    to the operator.
+  * ``fa_version`` and ``soft_cap`` axes are dropped: the NPU path has no
+    FlashAttention version and never forwards ``logits_soft_cap`` to the operator.
   * ``head_size = 256`` is excluded: unsupported by the CANN TND kernel.
   * ``(8, 8, 8)`` (no shared prefix) is omitted from ``NPU_CASES``: it
     produces an empty block table, which the CANN kernel rejects
@@ -83,6 +82,7 @@ try:
         prepare_inputs,
         run_cascade_beam_attention,
     )
+    from vllm_gr.v1.attention.backends.ascend.context import AscendBeamAttentionContext
 except ImportError:
     if pytest is not None:
         pytest.skip(
@@ -206,7 +206,6 @@ def run_cascade_beam_attention_npu(inputs: BeamAttnInputs) -> torch.Tensor:
     output = run_cascade_beam_attention(
         inputs,
         device=inputs.query.device,
-        vllm_flash_attn_version=0,  # NPU
         logits_soft_cap=None,
         npu_causal_atten_mask=npu_causal_atten_mask,
     )
@@ -275,6 +274,7 @@ def run_case(case: CaseSpec) -> dict[str, object]:
         dtype=case.dtype,
         suffix_kv_len=suffix,
         device=DEVICE,
+        context_cls=AscendBeamAttentionContext,
     )
 
     # Reference first (pure torch, cannot fail the kernel).

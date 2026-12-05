@@ -4,28 +4,28 @@ To run Beam search, use the [offline quickstart](../getting_started/quickstart.m
 or send an [HTTP Beam request](../serving/completions.md#request). Use the
 matrix to choose settings for your device.
 
-The first release includes CUDA and Ascend inference and experimental gRPC.
+The [ModelRunner selection reference](../configuration/README.md#modelrunner-selection)
+describes how to configure the runner for a Python integration or server.
 CPU packages support packaging and host checks only.
-The matrix describes the documented runtime paths and their configuration limits.
 
 ## Support matrix
 
 | Feature | CUDA | Ascend NPU | Details |
 | --- | --- | --- | --- |
-| vLLM ModelRunner | Library and general CLI default to V1. The direct offline Beam, HTTP and OneRec gRPC examples select V2 by default. | ModelRunner V1 required for Beam search | [ModelRunner selection](../configuration/README.md#modelrunner-selection), [example defaults](../../examples/README.md#choose-a-modelrunner) |
+| vLLM ModelRunner for Beam | V2 when compatible, with automatic V1 fallback | V1 required and selected by default | [ModelRunner selection](../configuration/README.md#modelrunner-selection) |
 | Catalog-constrained Beam (constraint table) | Supported | Supported | [Configure a constraint table](../configuration/README.md#constraint-table) |
-| Full-vocabulary Beam without a catalog | Supported | Supported, with execution boundaries | [Beam Search on NPU](beam_search_npu.md) |
-| Dynamic Beam widths | Supported | Supported with or without a table. In full-vocabulary mode, candidate and retained widths must match at each step. | [Beam settings](../configuration/README.md#beam-settings), [Ascend execution limits](beam_search_npu.md#supported-execution-boundaries) |
-| Independent per-parent candidate widths | Supported | Supported with an NPU constraint table, within its `max_top_k`. | [Beam settings](../configuration/README.md#beam-settings) |
-| Beam Decode graphs | Supported (`gr.beam_graph_enabled`) | FULL replay requires fused xllm Decode and an eligible batch matching a captured batch size and Decode input width. | [CUDA ModelRunner V2](../design/module/model_runner_v2.md), [Ascend capture and fallback](../design/feature/npu_decode_execution.md#decode-graph-capture) |
+| Full-vocabulary Beam without a catalog | Supported | Supported within the NPU execution limits | [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
+| Dynamic Beam widths | Supported | Supported with or without a table | [Beam settings](../configuration/README.md#beam-settings), [Ascend execution limits](../configuration/README.md#ascend-npu-execution-limits) |
+| Independent per-parent candidate widths | Supported | Supported with a constraint table | [Beam settings](../configuration/README.md#beam-settings) |
+| Beam Decode graphs | Supported | FULL replay for eligible captures | [CUDA ModelRunner V2](../design/module/model_runner_v2.md), [Ascend capture and fallback](../design/feature/npu_decode_execution.md#decode-graph-capture) |
 | Prefill graphs | Supported; explicit capture configuration | Opt-in BSND Prefill graphs | [Prefill capture](../design/feature/cuda_prefill_graph.md), [BSND Prefill](../design/feature/npu_prefill_bsnd.md) |
-| Asynchronous scheduling | Supported | Supported | [Configuration](../configuration/README.md#asynchronous-scheduling), [CUDA walkthrough](onerec_quickstart.md), [Ascend example](beam_search_npu.md#configuration-and-python-entry-point) |
+| Asynchronous scheduling | Supported | Supported | [Configuration](../configuration/README.md#asynchronous-scheduling) |
 | Multi-Trie selection per request | Supported | Supported | [Constraint tables](../configuration/constraint_tables.md) |
 | gRPC transport | Experimental, requires the `grpc` extra | Ascend-specific validation remains to be documented | [gRPC token inputs and CUDA example](../serving/grpc.md) |
-| Checkpoint updates on running instances | Supported with a drained instance | Supported with a drained instance | [Model and catalog updates](weight_update.md) |
-| Online catalog replacement | Supported on the asynchronous Beam path | Compile and load the new table at startup | [Model and catalog updates](weight_update.md) |
+| Checkpoint updates on running instances | Drain the instance; requires gRPC and an admin listener | Drain the instance; gRPC deployment validation remains undocumented | [Serving prerequisites](weight_update.md#serving-prerequisites) |
+| Online catalog replacement | Asynchronous Beam with gRPC and an admin listener | Compile and load the new table at startup | [Serving prerequisites](weight_update.md#serving-prerequisites) |
 | NPU decode execution modes (`xllm`, `cascade`) | Not applicable | Supported | [Decode execution](../design/feature/npu_decode_execution.md) |
-| SID stage projection for catalog-free generation | Not applicable | Supported | [Beam Search on NPU](beam_search_npu.md) |
+| SID stage projection for catalog-free generation | Not applicable | Supported | [SID token families](../configuration/README.md#sid-token-families-without-a-catalog) |
 | Caller-owned XAttention output binding | Not applicable | Optional, separate build | [XAttention output](../design/feature/npu_decode_execution.md#caller-owned-xattention-output) |
 
 ## How to read this matrix
@@ -42,6 +42,6 @@ The matrix describes the documented runtime paths and their configuration limits
 
 ## See also
 
-- [Platform backend contract](../design/module/platform_backend.md) for how a device
-  provider is registered and activated.
-- [Supported models](../models/supported_models.md) for the model list.
+- [GR platform integration](../design/module/platform_backend.md) for how GR matches the
+  native vLLM platform to a built-in or independently installed implementation.
+- [Supported models](README.md#models) for the model list.

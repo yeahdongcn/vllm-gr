@@ -42,12 +42,16 @@ from vllm_gr.v1.attention.backends import (  # noqa: E402
     beam_attn_npu,
     beam_attn_npu_xllm,
 )
+from vllm_gr.v1.attention.backends.ascend.context import (  # noqa: E402
+    AscendBeamAttentionContext as BeamAttentionContext,
+)
+from vllm_gr.v1.attention.backends.ascend.metadata import (  # noqa: E402
+    AscendBeamAttentionMetadataBuilder,
+)
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (  # noqa: E402
     BeamAttentionMetadata,
-    BeamAttentionMetadataBuilder,
 )
 from vllm_gr.v1.beam import BEAM_DATA_VAR  # noqa: E402
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext  # noqa: E402
 from vllm_gr.v1.beam.attention_pool import BeamAttentionPool  # noqa: E402
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView  # noqa: E402
 from vllm_gr.v1.beam.session import BeamSearchSession  # noqa: E402
@@ -66,7 +70,7 @@ MAX_DECODE_STEPS = 8
 NUM_LAYERS = 1
 
 
-@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.l2  # type: ignore[misc]
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("case", "expected"),
     [
@@ -216,7 +220,7 @@ def _build_incremental_metadata(
 
     token = BEAM_DATA_VAR.set(beam_info)
     try:
-        builder = BeamAttentionMetadataBuilder.__new__(BeamAttentionMetadataBuilder)
+        builder = AscendBeamAttentionMetadataBuilder.__new__(AscendBeamAttentionMetadataBuilder)
         builder.vllm_config = SimpleNamespace(speculative_config=None)
         builder.device = DEVICE
         builder.block_size = BLOCK_SIZE
@@ -227,8 +231,6 @@ def _build_incremental_metadata(
         builder.max_num_splits = 0
         builder.num_heads_q = num_query_heads
         builder.num_kv_heads = NUM_KV_HEADS
-        builder._is_cuda = False
-        builder._is_npu = True
         # The builder was created via __new__ (no __init__ buffer allocation);
         # build() reads these attributes, so mirror the non-graph defaults.
         builder._fixed_buffers = False
@@ -263,7 +265,6 @@ def _run_mode(
         sliding_window_size=None,
         scale=scale,
         logits_soft_cap=0.0,
-        vllm_flash_attn_version=0,
         s_aux=None,
         alibi_slopes=None,
         beam_pool=pool,

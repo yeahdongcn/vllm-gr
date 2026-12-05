@@ -105,27 +105,9 @@ class BeamAttentionContext:
         num_layers: int,
         device: torch.device,
         dtype: torch.dtype,
-        enable_short_suffix_attention: bool = False,
     ):
-        if enable_short_suffix_attention:
-            if device.type != "cuda":
-                raise ValueError("Short suffix attention requires CUDA")
-            if max_decode_steps < 1:
-                raise ValueError("Short suffix attention requires positive pool capacity")
-            from vllm_gr.v1.attention.backends.beam_attn_gpu import (
-                short_suffix_head_size_supported,
-            )
-
-            if not short_suffix_head_size_supported(head_dim) or dtype not in (
-                torch.float16,
-                torch.bfloat16,
-                torch.float32,
-            ):
-                raise ValueError(
-                    "Short suffix attention requires a FlashAttention-compatible "
-                    "head size (multiple of 8, at most 256) and FP16/BF16/FP32"
-                )
-        self.enable_short_suffix_attention = enable_short_suffix_attention
+        self.decode_mode = "cascade"
+        self.enable_short_suffix_attention = False
         _validate_pool_dtype(dtype)
 
         self.max_batch = max_batch
@@ -152,23 +134,9 @@ class BeamAttentionContext:
             for _ in range(num_layers)
         ]
 
-        # Stable CUDA pointer tables consumed by the fused all-layer KV
-        # reorder.  Building these once removes two per-step device tensors and
-        # the matching in-place pointer-offset kernels from postprocessing.
-        if device.type == "cuda":
-            self.pool_key_ptrs = torch.tensor(
-                [pool.unshared_key.data_ptr() for pool in self.pools],
-                dtype=torch.int64,
-                device=device,
-            )
-            self.pool_value_ptrs = torch.tensor(
-                [pool.unshared_value.data_ptr() for pool in self.pools],
-                dtype=torch.int64,
-                device=device,
-            )
-        else:
-            self.pool_key_ptrs = None
-            self.pool_value_ptrs = None
+        # Concrete contexts may supply stable tables for their reorder kernel.
+        self.pool_key_ptrs: torch.Tensor | None = None
+        self.pool_value_ptrs: torch.Tensor | None = None
 
         # Suffix KV temporary buffers (for cascade attention)
         # Partitioned by slot: each slot gets max_beams * max_decode_steps rows
@@ -187,24 +155,6 @@ class BeamAttentionContext:
         # decode_step_buf: device-side scalar, read by Triton cache_unshared_kv kernel
         # and filled each step before model forward / graph replay.
         self.decode_step_buf = torch.zeros(1, dtype=torch.int32, device=device)
-
-        # decode_step_1based_buf: device-side 1-based step count consumed by the
-        # xllm cache_unshared_kv / x_attention kernels (their ABI takes an int32
-        # [1] device tensor).  Refreshed each step outside the graph so a
-        # captured ACL graph reads the fresh value at replay.
-        self.decode_step_1based_buf = torch.zeros(1, dtype=torch.int32, device=device)
-
-        # xllm_block_table_buf: pool-slot block table for the xllm
-        # cache_unshared_kv kernel (replaces the per-call torch.tensor([slot])
-        # allocation; request i maps to pool slot xllm_block_table_buf[i]).
-        self.xllm_block_table_buf = torch.zeros(max_batch, dtype=torch.int32, device=device)
-
-        # Whether the attached worker consumes the NPU xllm device buffers
-        # (decode_step_1based_buf / xllm_block_table_buf).  Only NPU kernels
-        # read them; on GPU the Triton copy_suffix/cache_unshared kernels read
-        # ``decode_step_buf`` alone, so the per-step fill_ of the xllm buffers
-        # (two redundant launches on the same stream) is skipped there.
-        self._gr_uses_xllm_buffers = getattr(device, "type", None) == "npu"
 
         # aux_key_buf / aux_value_buf: pre-allocated PER-LAYER scratch buffers
         # for select_unshared_kv. The leading dim is num_layers: the fused

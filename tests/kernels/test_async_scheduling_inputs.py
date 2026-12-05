@@ -25,9 +25,10 @@ from vllm_gr.v1.attention.backends import beam_attn_metadata_layout as layout
 from vllm_gr.v1.attention.backends import beam_attn_metadata_tensors as tensors
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     BeamAttentionMetadataBuilder,
-    build_async,
 )
 from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import build_async_layout
+from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
+from vllm_gr.v1.attention.backends.cuda.metadata import build_async
 from vllm_gr.v1.beam.dispatch import (
     GR_RETIRE_RESULT_ATTR,
     GR_WORKER_RESULT_ATTR,
@@ -81,7 +82,7 @@ def test_each_decode_rebuilds_without_cache_or_device_reads(monkeypatch, width, 
                 (tensors, "cached_seqlens_views"),
                 (tensors, "upload_incremental_seqlens"),
                 (tensors, "pack_int32_to_dev"),
-                (tensors, "get_schedule"),
+                (cuda_metadata, "get_schedule"),
             ):
                 patch.setattr(module, name, forbidden)
             for name in ("item", "cpu", "tolist"):
@@ -269,7 +270,7 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
         GPUBeamStageRunner,
         get_stage_runner,
     )
-    from vllm_gr.v1.worker.gr_startup import capture_async_forward
+    from vllm_gr.v1.worker.cuda.stage_capture import capture_cuda_v1_forward
 
     captures: list[tuple[int, int, int]] = []
     original_capture = BeamDecodeGraph.capture
@@ -302,7 +303,7 @@ def test_startup_capture_is_reused_across_prompt_lengths_and_budgets(monkeypatch
         worker,
         lambda ids, positions: ids[:, None].to(torch.float16).expand(-1, 6) + positions[:, None],
     )
-    assert capture_async_forward(worker, hooks_type=CudaStageHooksV1)
+    assert capture_cuda_v1_forward(worker, hooks_type=CudaStageHooksV1)
     assert freezes == []
     owner = worker._gr_gpu_stage_runner
     graph = owner.graph

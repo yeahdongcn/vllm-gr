@@ -28,6 +28,10 @@ from tests.kernels.beam_stage_test_utils import (
     runtime,
 )
 from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES
+from vllm_gr.constraints.versioned_table import (
+    VersionedConstraintTable,
+    current_backend,
+)
 from vllm_gr.ops.cuda.beam_kv_cache import (
     cache_unshared_kv_graph,
     copy_suffix_kv_graph,
@@ -72,6 +76,35 @@ def test_admission_accepts_full_attention(dtype):
     assert owner.beam.workspace.execution_owner is owner
     assert worker._beam_context.max_batch == owner.beam.workspace.max_batch
     assert owner.beam.workspace.max_batch == max(SUPPORTED_BEAM_BATCH_SIZES)
+    done = torch.Event()
+    done.record()
+    owner.release(owner.binding, consumer_done=done)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.l2
+def test_stage_runner_unwraps_live_versioned_constraint_backend(dtype):
+    """The wrapper stays the binding identity; backend access unwraps it.
+
+    ``admission_worker`` installs a real ``VersionedConstraintTable`` (no
+    attribute forwarding). Initialization, admission and sampling must resolve
+    its current backend instead of reading members off the wrapper.
+    """
+    worker = admission_worker(dtype=dtype)
+    wrapper = worker.constraint_backend
+    assert isinstance(wrapper, VersionedConstraintTable)
+
+    owner = get_stage_runner(worker, dispatch(metadata()), hooks_type=CudaStageHooksV1)
+    assert owner.backend is wrapper
+    assert current_backend(owner.backend) is wrapper.get()
+
+    owner.admit(dispatch(metadata()))
+    owner.temperatures.fill_(1)
+    owner.prefixes.fill_(-1)
+    owner.logits = torch.zeros(
+        (1, worker.model_config.get_vocab_size()), dtype=dtype, device=worker.device
+    )
+    owner.sample().get_output()
     done = torch.Event()
     done.record()
     owner.release(owner.binding, consumer_done=done)
@@ -959,13 +992,15 @@ def test_sliced_head_selection_can_capture_projection_and_repair(monkeypatch, to
             owner, hidden, rows, top_k, scratch, result[:3], result[3]
         )
 
-    with monkeypatch.context() as patch:
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with monkeypatch.context() as patch, torch.cuda.stream(stream):
         patch.setattr(torch, "mm", counted_mm)
         run()
     assert projections == [cols] * (vocab_size // cols) + [vocab_size % cols]
     torch.accelerator.synchronize()
     graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
+    with torch.cuda.graph(graph, stream=stream):
         run()
     for iteration in range(2):
         if iteration:

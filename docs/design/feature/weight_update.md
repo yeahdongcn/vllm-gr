@@ -120,9 +120,13 @@ sequenceDiagram
 ```
 
 1. **Load and validate.** Each worker loads the candidate table and checks its
-   Trie count and vocabulary projection.
-2. **Publish locally.** A worker that passes validation switches its own
-   default table. A worker that fails keeps its previous default; workers
+   Trie count and vocabulary projection. For an eligible streaming constrained
+   LM head, the worker also prewarms the new table's Triton kernels before
+   publication. This is required: a prewarm failure, including a temporary
+   scratch out-of-memory error, closes the candidate and leaves the old table
+   active on that Worker rather than deferring compilation to Decode.
+2. **Publish locally.** A worker that passes validation and preparation switches
+   its own default table. A worker that fails keeps its previous default; workers
    publish independently, so one failure cannot undo another worker's switch.
 3. **Record.** EngineCore records the instance version after the worker calls
    return.
@@ -145,19 +149,9 @@ new tables can coexist in worker memory during a catalog reload.
 
 ## Configuration
 
-| Setting | Effect |
-| --- | --- |
-| `update_mode` | Selects which instances a task targets and how they are grouped. The output is validated before any download or mutation. |
-| `update_process` | Per-resource rollout: `PausedUpdateProcess` for checkpoints, `OnlineUpdateProcess` for catalogs. |
-| `checker` | Overrides the default staged-file checker for a task. |
-| `max_local_checkpoints` | Number of cached checkpoint versions to keep (default 2). See [cache retention](#cache-retention). |
-| `gr.admin_port` | Enables the instance's HTTP management listener, which owns checkpoint validity and reports the committed version. |
-| `gr.trie_retention_seconds` | Grace period before an unused Trie version can be collected (default 60 seconds). |
-
-The mode and process pairings above are conventions; the sidecar does not
-enforce them. Sidecar and target services must see staged files at the same
-absolute path. For startup and publication steps, see the
-[deployment guide](../../user_guide/weight_update.md).
+The [deployment guide](../../user_guide/weight_update.md#configuration) owns
+sidecar settings and the runnable configuration link. The mode and process
+pairings above are conventions; the sidecar does not enforce them.
 
 ### Cache retention
 
@@ -186,7 +180,7 @@ dot-directories or symbolic links.
 [Sidecar runtime](../../../tests/sidecar/test_runtime.py), [management](../../../tests/sidecar/test_management.py),
 [retention](../../../tests/sidecar/test_retention.py) and [worker update](../../../tests/sidecar/test_worker_update.py)
 tests cover rollout order, 409 handling and validity transitions, cache
-pruning and Trie switching. The [HDFS system entry point](../../../tests/st/run_sidecar_hdfs.py)
+pruning and Trie switching. The [HDFS system entry point](../../../tests/e2e/run_sidecar_hdfs.py)
 exercises the end-to-end rollout and failure recovery.
 
 ## Source map

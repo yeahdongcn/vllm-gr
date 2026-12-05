@@ -7,14 +7,21 @@ import json
 import math
 import os
 import statistics
+import sys
 from pathlib import Path
+
+# Direct script invocation has the script directory on sys.path, not the checkout.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from benchmarks.baseline import read_baseline, select_hardware_baseline, write_json
 
 TASKS = ("video", "ad", "product", "label_cond", "interactive")
 IDENTITY_KEYS = (
     "source_sha256",
     "sample_ids",
-    "artifact_digest",
-    "tokenizer_digest",
+    "constraint_workload_digest",
+    "prompt_workload_digest",
     "interactive_tailcut_count",
     "model_revision",
     "engine_config",
@@ -36,6 +43,15 @@ def _task_result(run_dir, task):
     if len(files) != 1:
         raise ValueError(f"{run_dir.name}/{task}: expected one B=4 1000-sample metrics file")
     metrics = json.loads(files[0].read_text(encoding="utf-8"))
+    for key in ("constraint_workload_digest", "prompt_workload_digest"):
+        digest = metrics.get(key)
+        if (
+            not isinstance(digest, str)
+            or not digest.startswith("sha256:")
+            or len(digest) != 71
+            or any(char not in "0123456789abcdef" for char in digest[7:])
+        ):
+            raise ValueError(f"{run_dir.name}/{task}: missing or invalid {key}; rerun Recall")
     if (
         metrics.get("task") != task
         or metrics.get("total_samples") != 1000
@@ -102,6 +118,9 @@ def _task_result(run_dir, task):
         "inference_seconds": metrics["elapsed_time"],
         "task_work_seconds": _read_seconds(run_dir / task / "wall_seconds.txt"),
         "identity": identity,
+        "runtime_identities": {
+            key: metrics[key] for key in ("artifact_digest", "tokenizer_digest")
+        },
         "graph_profile": graph_profile,
         "graph_runtime": graph_runtime,
         "engine_policy": policy,
@@ -122,6 +141,28 @@ def _stats(values, scale=1):
         )
         * scale,
     }
+
+
+def _select_recall_baseline(document, accelerator):
+    """Adapt the Recall schema to the shared hardware baseline selector."""
+    schema = document.get("schema_version")
+    if type(schema) is int and schema == 2:
+        selected, name = select_hardware_baseline(document, accelerator)
+    elif type(schema) is int and schema == 1:
+        name = (document.get("runtime_provenance") or {}).get("accelerator")
+        selected, name = select_hardware_baseline(
+            {"hardware_baselines": {name: document}}, accelerator
+        )
+    else:
+        raise ValueError("Unsupported Recall baseline schema")
+    recorded = (selected.get("runtime_provenance") or {}).get("accelerator")
+    if (
+        not isinstance(recorded, str)
+        or recorded.strip().casefold() != accelerator.strip().casefold()
+    ):
+        raise ValueError(f"Recall baseline does not match accelerator {accelerator!r}")
+    selected["schema_version"] = 1
+    return selected, name
 
 
 def summarize(root, repeats, baseline_path=None):
@@ -165,6 +206,7 @@ def summarize(root, repeats, baseline_path=None):
                     "recall@32": run["tasks"][task]["recall@32"],
                     "pid_recall@32": run["tasks"][task]["pid_recall@32"],
                     **run["tasks"][task]["identity"],
+                    **run["tasks"][task]["runtime_identities"],
                 }
                 for task in TASKS
             }
@@ -196,9 +238,13 @@ def summarize(root, repeats, baseline_path=None):
     baseline = None
     floors = None
     calibration_repeats = None
+    baseline_hardware = None
     suspected_tasks = []
     if baseline_path is not None:
-        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        baseline, baseline_hardware = _select_recall_baseline(
+            read_baseline(baseline_path),
+            (candidate["runtime_provenance"] or {}).get("accelerator"),
+        )
         if (
             baseline.get("schema_version") != 1
             or baseline.get("batch_size") != 4
@@ -261,6 +307,7 @@ def summarize(root, repeats, baseline_path=None):
         "per_run_wall_seconds": total_times,
         "task_variability": variability,
         "baseline_file": str(baseline_path) if baseline_path is not None else None,
+        "baseline_hardware": baseline_hardware,
         "baseline_sid_recall32_floors": floors,
         "baseline_calibration_repeats": calibration_repeats,
         "suspected_tasks": suspected_tasks,
@@ -290,6 +337,9 @@ def summarize(root, repeats, baseline_path=None):
     if baseline is not None:
         lines.extend(
             (
+                f"GPU model: {candidate['runtime_provenance']['accelerator']}. "
+                f"Selected baseline: {baseline_hardware}.",
+                "",
                 "### Accuracy compared with the committed baseline",
                 "",
                 "Current values are medians across the available measurements "
@@ -409,6 +459,19 @@ def summarize(root, repeats, baseline_path=None):
     return candidate, result, "\n".join(lines) + "\n", failures
 
 
+def write_summary(root, repeats, baseline_path=None):
+    """Persist the comparison before the caller decides whether the gate fails."""
+    candidate, result, summary, failures = summarize(root, repeats, baseline_path)
+    write_json(root / "b4_baseline_candidate.json", candidate)
+    write_json(root / "b4_repeat_summary.json", result)
+    (root / "b4_repeat_summary.md").write_text(summary, encoding="utf-8")
+    print(summary, flush=True)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as stream:
+            stream.write(summary)
+    return result, failures
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--result-dir", type=Path, required=True)
@@ -416,18 +479,7 @@ def main():
     args = parser.parse_args()
     baseline_name = os.environ.get("V1_RECALL_BASELINE_FILE")
     baseline_path = Path(baseline_name) if baseline_name else None
-    candidate, result, summary, failures = summarize(args.result_dir, args.repeats, baseline_path)
-    (args.result_dir / "b4_baseline_candidate.json").write_text(
-        json.dumps(candidate, indent=2) + "\n", encoding="utf-8"
-    )
-    (args.result_dir / "b4_repeat_summary.json").write_text(
-        json.dumps(result, indent=2) + "\n", encoding="utf-8"
-    )
-    (args.result_dir / "b4_repeat_summary.md").write_text(summary, encoding="utf-8")
-    print(summary, flush=True)
-    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
-        with open(path, "a", encoding="utf-8") as stream:
-            stream.write(summary)
+    _, failures = write_summary(args.result_dir, args.repeats, baseline_path)
     if failures:
         raise SystemExit("Recall gate failed: " + "; ".join(failures))
 

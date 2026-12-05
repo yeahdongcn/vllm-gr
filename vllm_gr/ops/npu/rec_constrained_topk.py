@@ -10,9 +10,11 @@ from typing import cast
 
 import torch
 
+from vllm_gr.config.models import MAX_CONSTRAINT_CANDIDATE_WIDTH
 from vllm_gr.ops.npu._xllm_loader import custom_ops as _custom_ops
 
-MAX_TOP_K = 256
+# One source of truth for the candidate-width ceiling across devices.
+MAX_TOP_K = MAX_CONSTRAINT_CANDIDATE_WIDTH
 NPUConstraintOp = Callable[..., tuple[torch.Tensor, torch.Tensor]]
 
 

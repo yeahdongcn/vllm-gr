@@ -19,7 +19,9 @@ from vllm_gr.config.models import DEFAULT_DEPLOYMENT
 from vllm_gr.constraints.loader import _upload_cuda_backend
 from vllm_gr.constraints.versioned_table import VersionedConstraintTable
 from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.context import (
+    CudaBeamAttentionContext as BeamAttentionContext,
+)
 from vllm_gr.v1.beam.dispatch import (
     GR_STAGE_OUTPUT_ATTR,
     GRDeviceStateRef,
@@ -118,7 +120,7 @@ def runtime(
     backend, _ = _upload_cuda_backend(
         make_table(), device=torch.device("cuda"), max_top_k=max(4, top_k), max_rows=4
     )
-    backend._mark_ready()
+    backend.mark_ready()
     worker = SimpleNamespace(
         vllm_config=engine_config(**(gr_options or {})),
         _beam_sessions={"session-0": session},
@@ -166,7 +168,7 @@ def admission_worker(
 ) -> SimpleNamespace:
     device = torch.device("cuda", torch.accelerator.current_device_index())
     backend, _ = _upload_cuda_backend(make_table(), device=device, max_top_k=4, max_rows=max_rows)
-    backend._mark_ready()
+    backend.mark_ready()
     workspace = BeamPostprocessWorkspace.allocate(
         max_batch=max(SUPPORTED_BEAM_BATCH_SIZES),
         beam_width=4,

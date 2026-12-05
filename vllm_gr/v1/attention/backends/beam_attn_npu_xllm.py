@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """xLLM fused-operator execution primitives for the Beam Attention backend.
 
-NPU-only execution module selected by the Ascend provider when
+NPU-only execution module selected by the Ascend integration when
 ``vllm_gr_npu_decode_execution == "xllm"``.  It replaces the cascade
 per-operator path only for the incremental beam decode branch; every other
 branch (std requests, prefill) forwards to
@@ -26,8 +26,8 @@ from vllm.logger import init_logger
 
 from vllm_gr.ops.npu import beam_ops
 from vllm_gr.v1.attention.backends import beam_attn_npu
+from vllm_gr.v1.attention.backends.ascend.metadata import AscendBeamAttentionMetadata
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-    BeamAttentionMetadata,
     require_beam_decode_session,
 )
 from vllm_gr.v1.attention.backends.npu_cache_layout import (
@@ -51,7 +51,6 @@ if not beam_ops.is_available():
 # Forwarded primitives: std requests, prefill and cache writes behave
 # exactly like the cascade module.
 is_available = beam_attn_npu.is_available
-get_flash_attn_version = beam_attn_npu.get_flash_attn_version
 supports_sinks = beam_attn_npu.supports_sinks
 reshape_and_cache = beam_attn_npu.reshape_and_cache
 # xllm owns decode. Prefill uses the native Ascend cascade primitives.
@@ -60,7 +59,9 @@ prefill_attention_bsnd = beam_attn_npu.prefill_attention_bsnd
 _GRAPH_CAPTURE_STATE = beam_attn_npu._GRAPH_CAPTURE_STATE
 
 
-def select_beam_rows(tensor: torch.Tensor, attn_metadata: BeamAttentionMetadata) -> torch.Tensor:
+def select_beam_rows(
+    tensor: torch.Tensor, attn_metadata: AscendBeamAttentionMetadata
+) -> torch.Tensor:
     """Reuse dense NPU rows only when their routing is proven to be identity.
 
     Fancy indexing also materializes contiguous storage. Keep it for strided,
@@ -69,7 +70,7 @@ def select_beam_rows(tensor: torch.Tensor, attn_metadata: BeamAttentionMetadata)
     rows = attn_metadata.num_prefix_indices
     if (
         tensor.device.type == "npu"
-        and getattr(attn_metadata, "npu_prefix_rows_are_identity", False)
+        and getattr(attn_metadata, "prefix_rows_are_identity", False)
         and attn_metadata.is_beam_decode
         and attn_metadata.std_indices is None
         and rows > 0
@@ -254,7 +255,7 @@ def _gather_shared_blocks(
 
 
 def _direct_attention_output(
-    output: torch.Tensor, query: torch.Tensor, attn_metadata: BeamAttentionMetadata
+    output: torch.Tensor, query: torch.Tensor, attn_metadata: AscendBeamAttentionMetadata
 ) -> torch.Tensor | None:
     """Only pure Beam rows have a caller-owned contiguous leading view."""
     if attn_metadata.std_indices is not None:
@@ -386,7 +387,7 @@ def _xllm_incremental_decode(
 
 
 def _cascade_fallback_reason(
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     sliding_window_size: list[int] | tuple[int, int] | None,
     logits_soft_cap: float,
     s_aux: torch.Tensor | None,
@@ -431,7 +432,6 @@ def cascade_attention(
     sliding_window_size: list[int] | tuple[int, int] | None,
     scale: float,
     logits_soft_cap: float,
-    vllm_flash_attn_version: int,
     s_aux: torch.Tensor | None = None,
     alibi_slopes: torch.Tensor | None = None,
     beam_pool: object = None,
@@ -456,7 +456,6 @@ def cascade_attention(
             sliding_window_size,
             scale,
             logits_soft_cap,
-            vllm_flash_attn_version,
             s_aux=s_aux,
             alibi_slopes=alibi_slopes,
             beam_pool=beam_pool,
@@ -495,7 +494,6 @@ def cascade_attention(
 __all__ = [
     "cache_unshared_kv",
     "cascade_attention",
-    "get_flash_attn_version",
     "is_available",
     "prefill_attention",
     "reshape_and_cache",

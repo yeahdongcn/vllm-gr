@@ -57,6 +57,30 @@ this is documented intent rather than a tested invariant. The
 [CUDA backend](../../../vllm_gr/constraints/cuda_backend.py) implements
 selection.
 
+Fixed-width CUDA Decode can consume the existing vocabulary window in tiles
+via the shared `gr.head_slice`, `gr.head_slice_min_rows`, and
+`gr.head_slice_max_mb` settings. `0` disables tiling without disabling the
+catalog vocabulary window. An explicit positive width skips the automatic row
+threshold but not the eligibility, tile alignment or workspace checks. The
+constrained reducer uses its own alignment, allowing an explicit width of 8192
+for medium windows. It retains full-window FP32 logsumexp and canonical legal
+candidate order. Its budget includes the logits tile, candidate storage and
+normalization statistics. Unsupported projection dtypes, batch-invariant
+execution, dynamic widths and windows without workspace savings use the native
+projection and existing selector.
+
+Sliced sampling runs outside native Forward CUDA Graphs. V1 and V2 borrow a
+single ModelRunner workspace, not one workspace per cached batch adapter.
+Smaller batches reuse the existing row capacity when the tile and candidate
+geometry fit the configured budget. A table replacement or a slice-width
+change may resize the workspace; model reload and shutdown release it.
+
+Sampling reads the current concrete table and sizes candidate storage for it.
+Catalog counts are not Triton specialization keys. A compatible replacement
+prewarms the sliced kernels using temporary single-row scratch before
+publication, with a device step and selectors for multi-Trie tables. If
+prewarming fails, the Worker closes the candidate and keeps the previous table.
+
 ### Ascend
 
 The loader creates a six-table view per Trie. A multi-Trie table is rebased;
@@ -87,13 +111,9 @@ routed through a CPU-resident operator.
 
 ## Reload and retention
 
-A reload rejects a changed Trie count or a changed vocabulary projection.
-Publishers must keep each version's artifact immutable. The management
-endpoint returns success immediately for the committed version. A worker
-loading a candidate checks the artifact digest against a same-named table
-only while that table is retained. Old versions expire lazily on a later
-table operation after `gr.trie_retention_seconds` (default 60). See the
-[versioned table](../../../vllm_gr/constraints/versioned_table.py).
+The [online catalog replacement contract](../feature/weight_update.md#online-catalog-replacement)
+defines compatibility, version immutability, publication, and reclamation.
+The worker implementation is [VersionedConstraintTable](../../../vllm_gr/constraints/versioned_table.py).
 
 ## Validation
 
@@ -102,7 +122,7 @@ table operation after `gr.trie_retention_seconds` (default 60). See the
 | [Table tests](../../../tests/constraints/test_table.py) | Tensor layout, offsets, pair keys and payload limits. |
 | [Artifact tests](../../../tests/constraints/test_artifact.py) | Safetensors round trips and multi-Trie metadata. |
 | [Backend parity tests](../../../tests/constraints/test_backend_parity.py) | CPU and torch fallback against the shared scoring contract. |
-| [NPU routing tests](../../../tests/constraints/test_npu_multi_trie_routing.py) | Per-row selector expansion and grouped dispatch. |
+| [NPU routing tests](../../../tests/constraints/test_multi_catalog_routing_npu.py) | Per-row selector expansion and grouped dispatch. |
 
 ## Source map
 

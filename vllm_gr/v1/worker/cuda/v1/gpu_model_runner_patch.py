@@ -4,23 +4,23 @@
 
 from __future__ import annotations
 
-import sys
 from functools import wraps
 
 import torch
 from vllm.logger import init_logger
 
+from vllm_gr.v1.attention.backends.cuda.context import (
+    create_beam_context as _create_beam_context,
+)
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
     BeamExecutionContractError,
 )
-from vllm_gr.v1.worker.cuda.runner_installer import V1_RUNNER
 from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import try_prepare_gr_prefill_inputs
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
     _beam_graph_enabled_for_run,
-    _create_beam_context,
     _get_gr_config,
 )
 
@@ -30,7 +30,6 @@ from vllm_gr.v1.worker.model_runner_contracts import (
     _WORKER_MODEL_FORWARD_PATCH_MARKER,
     _WORKER_PREPARE_PATCH_MARKER,
     _WORKER_SAMPLE_TOKENS_PATCH_MARKER,
-    is_worker_runner_patched,
 )
 from vllm_gr.v1.worker.prefill_graph_common import scheduled_requests_are_fresh
 from vllm_gr.v1.worker.prefill_graph_runner import (
@@ -49,15 +48,20 @@ def make_patched_prepare_inputs_gpu(_orig_prepare_inputs):
         return _orig_prepare_inputs
 
     @wraps(_orig_prepare_inputs)
-    def patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens):
+    def patched_prepare_inputs(self, scheduler_output, num_scheduled_tokens, **kwargs):
         # Publish the scheduler output so the _model_forward prefill-graph
         # interception can classify the batch and extract token counts.
         self._current_scheduler_output = scheduler_output
 
-        logits_indices = try_prepare_gr_prefill_inputs(self, scheduler_output, num_scheduled_tokens)
+        logits_indices = None
+        # Vendor-specific options must be handled by the native input preparation.
+        if not kwargs:
+            logits_indices = try_prepare_gr_prefill_inputs(
+                self, scheduler_output, num_scheduled_tokens
+            )
         if logits_indices is None:
             logits_indices, spec_decode_metadata, max_num_sampled_tokens = _orig_prepare_inputs(
-                self, scheduler_output, num_scheduled_tokens
+                self, scheduler_output, num_scheduled_tokens, **kwargs
             )
         else:
             spec_decode_metadata = None
@@ -402,9 +406,7 @@ def capture_beam_decode_graph(runner) -> bool:
     Returns True if a graph was captured.
     """
     from vllm_gr.v1.worker.cuda.beam_decode_graph import get_beam_decode_graph
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     gr_cfg = _get_gr_config(runner)
     width = gr_cfg.beam_max_width
@@ -494,22 +496,6 @@ def capture_beam_decode_graph(runner) -> bool:
             width,
         )
     return captured
-
-
-def discover_worker_runners() -> tuple[tuple[str, type], ...]:
-    """Discover the upstream GPU ModelRunner without importing NPU runtime."""
-    try:
-        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-    except ImportError as exc:
-        logger.warning(
-            "Failed to import vllm.v1.worker.gpu_model_runner.GPUModelRunner; "
-            "skipping vllm-gr GPU beam-search runner patches for this attempt. "
-            "ImportError: %s",
-            exc,
-        )
-        logger.debug("GPUModelRunner import traceback", exc_info=True)
-        return ()
-    return (("GPUModelRunner", GPUModelRunner),)
 
 
 make_patched_prepare_inputs = make_patched_prepare_inputs_gpu
@@ -714,27 +700,3 @@ def capture_prefill_graphs(runner) -> None:
 
 
 make_patched_model_forward = make_patched_model_forward_gpu
-
-
-def is_patched(runner_class: type) -> bool:
-    from vllm_gr.v1.worker.runner_lifecycle import has_runner_lifecycle
-
-    return is_worker_runner_patched(runner_class) and has_runner_lifecycle(runner_class, V1_RUNNER)
-
-
-def install() -> None:
-    """Install CUDA Worker utilities and the V1 native runner wrappers."""
-    from vllm_gr.v1.worker.cuda.gpu_postprocess_workspace import (
-        make_load_model_with_beam_postprocess_workspace,
-    )
-    from vllm_gr.v1.worker.cuda.runner_installer import install_worker_hooks
-    from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
-    from vllm_gr.v1.worker.model_runner_patch import install_v1_worker_hooks
-
-    install_worker_hooks()
-    install_v1_worker_hooks(
-        sys.modules[__name__],
-        cuda_hooks_type=CudaStageHooksV1,
-        workspace_load_patcher=make_load_model_with_beam_postprocess_workspace,
-        implementation_id=V1_RUNNER,
-    )

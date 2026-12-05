@@ -77,7 +77,7 @@ def test_dynamic_stage_execution_and_reuse(
         max_top_k=2 if per_parent_beam_widths is not None else 4,
         max_rows=batch * 4,
     )
-    backend._mark_ready()
+    backend.mark_ready()
     worker.constraint_backend = VersionedConstraintTable(backend, loader=lambda _: backend)
     if not constrained:
         worker.constraint_backend = None

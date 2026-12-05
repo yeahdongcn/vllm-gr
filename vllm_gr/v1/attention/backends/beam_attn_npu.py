@@ -12,8 +12,8 @@ import torch
 import torch_npu
 from vllm.logger import init_logger
 
+from vllm_gr.v1.attention.backends.ascend.metadata import AscendBeamAttentionMetadata
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-    BeamAttentionMetadata,
     require_beam_decode_session,
     resolve_beam_pool,
 )
@@ -27,15 +27,6 @@ cache_unshared_kv = write_eager_step
 
 def is_available() -> bool:
     return True
-
-
-def get_flash_attn_version(
-    *,
-    requires_alibi: bool = False,
-    head_size: int | None = None,
-) -> int:
-    del requires_alibi, head_size
-    return 0
 
 
 def supports_sinks() -> bool:
@@ -105,11 +96,10 @@ def cascade_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     sliding_window_size: list[int] | tuple[int, int] | None,
     scale: float,
     logits_soft_cap: float,
-    vllm_flash_attn_version: int,
     s_aux: torch.Tensor | None = None,
     alibi_slopes: torch.Tensor | None = None,
     beam_pool: object = None,  # Per-layer pool, passed explicitly by forward()
@@ -313,11 +303,10 @@ def prefill_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     sliding_window_size: list[int] | tuple[int, int] | None,
     scale: float,
     logits_soft_cap: float,
-    vllm_flash_attn_version: int,
     s_aux: torch.Tensor | None = None,
     alibi_slopes: torch.Tensor | None = None,
 ) -> None:
@@ -327,7 +316,7 @@ def prefill_attention(
     block_table): for pure prefill batches all the grouped std_* fields are
     None, so they must not be consulted here.
     """
-    del sliding_window_size, logits_soft_cap, vllm_flash_attn_version, s_aux, alibi_slopes
+    del sliding_window_size, logits_soft_cap, s_aux, alibi_slopes
     num_reqs = attn_metadata.num_reqs
     if num_reqs <= 0:
         return
@@ -409,7 +398,7 @@ def _prefill_attention_graph(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     scale: float,
 ) -> None:
     """Capture-time prefill attention: FIA-v2 wrapped in a graph task group.
@@ -476,10 +465,10 @@ def _prefill_attention_graph(
             raise RuntimeError("FIA-v2 workspace sizing failed during prefill graph capture")
     workspace = entry.workspace
     lse = torch.empty(1, dtype=output.dtype, device=output.device)
-    stream = torch.npu.current_stream()
-    torch.npu.graph_task_group_begin(stream)
+    stream = torch.npu.current_stream()  # type: ignore[attr-defined]
+    torch.npu.graph_task_group_begin(stream)  # type: ignore[attr-defined]
     torch_npu.npu_fused_infer_attention_score_v2.out(**kw, workspace=workspace, out=[output, lse])
-    handle = torch.npu.graph_task_group_end(stream)
+    handle = torch.npu.graph_task_group_end(stream)  # type: ignore[attr-defined]
     # Persist the effective capture parameters, including the absence of a
     # causal mask. Metadata may carry a prebuilt mask even for non-causal FIA.
     mask = kw["atten_mask"]
@@ -549,7 +538,31 @@ def update_graph_params(
         return False
     if not entry.layers:
         return True
+    if block_table.ndim != 2 or block_table.shape[0] < len(kvlen_list):
+        logger.warning(
+            "NPU prefill graph update: block table shape %s cannot represent %d requests.",
+            tuple(block_table.shape),
+            len(kvlen_list),
+        )
+        return False
+    max_kvlen = max(kvlen_list, default=0)
+    if entry.max_kvlen > 0 and max_kvlen > entry.max_kvlen:
+        logger.warning(
+            "NPU prefill graph update: KV length %d exceeds workspace bound %d.",
+            max_kvlen,
+            entry.max_kvlen,
+        )
+        return False
+    block_table_cols = block_table.shape[1]
     for task in entry.layers:
+        if max_kvlen > block_table_cols * task.block_size:
+            logger.warning(
+                "NPU prefill graph update: KV length %d exceeds block-table capacity %d; "
+                "skipping before any task update.",
+                max_kvlen,
+                block_table_cols * task.block_size,
+            )
+            return False
         if any(
             tensor is None for tensor in (task.output, task.query, task.key, task.value, task.lse)
         ):
@@ -558,7 +571,7 @@ def update_graph_params(
                 "aborting the update (the replay would execute with stale params)."
             )
             return False
-    serving_stream = torch.npu.current_stream()
+    serving_stream = torch.npu.current_stream()  # type: ignore[attr-defined]
     signature = (
         serving_stream,
         tuple(qlen_list),
@@ -594,7 +607,7 @@ def update_graph_params(
     # CANN's RIC task update requires the update stream to be the CURRENT
     # stream (vllm-ascend wraps update_attn_params the same way); issuing the
     # update on a non-current stream fails with 507000.
-    with torch.npu.stream(update_stream):
+    with torch.npu.stream(update_stream):  # type: ignore[attr-defined]
         # Order this update's device work AFTER the previous replay: without
         # this dependency the update's FIA executions would run on the update
         # stream concurrently with the previous replay on the serving stream,
@@ -628,11 +641,11 @@ def update_graph_params(
                 qlen_list=qlen_list,
                 kvlen_list=kvlen_list,
             )
-            torch.npu.graph_task_update_begin(update_stream, task.handle)
+            torch.npu.graph_task_update_begin(update_stream, task.handle)  # type: ignore[attr-defined]
             torch_npu.npu_fused_infer_attention_score_v2.out(
                 **kw, workspace=entry.workspace, out=[output, lse]
             )
-            torch.npu.graph_task_update_end(update_stream)
+            torch.npu.graph_task_update_end(update_stream)  # type: ignore[attr-defined]
     entry._last_update_signature = signature
     return True
 
@@ -643,7 +656,7 @@ def prefill_attention_bsnd(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: AscendBeamAttentionMetadata,
     scale: float,
 ) -> None:
     """BSND prefill attention: shape-bound FIA, no per-layer host update.

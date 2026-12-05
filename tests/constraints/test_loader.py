@@ -17,7 +17,7 @@ import torch
 
 from tests.constraints.test_table import make_table
 from vllm_gr.config import ConstraintBackendKind, ConstraintTableSpec
-from vllm_gr.constraints import loader
+from vllm_gr.constraints import loader, readiness
 from vllm_gr.constraints.artifact import save_constraint_table_artifact
 from vllm_gr.constraints.backend import INVALID_LOGIT, ConstraintBackendInfo
 from vllm_gr.constraints.npu_backend import NPUConstraintBackend
@@ -180,7 +180,7 @@ def test_upload_sync_failure_releases_all_created_tensors(
         raise error
 
     monkeypatch.setattr(loader, "_upload_table_tensor", upload)
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", fail_sync)
+    monkeypatch.setattr(readiness, "synchronize", fail_sync)
     with pytest.raises(RuntimeError) as raised:
         loader._upload_npu_backend(  # noqa: SLF001
             table,
@@ -215,7 +215,7 @@ def test_npu_stage_vocab_allocation_requires_explicit_eligible_worker(
         allocations.append(table)
 
     monkeypatch.setattr(loader, "build_npu_stage_vocab", build_stage_vocab)
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     backend, _ = loader._upload_npu_backend(  # noqa: SLF001
         table,
         device=torch.device("cpu"),
@@ -240,7 +240,7 @@ def test_direct_npu_upload_does_not_allocate_stage_vocab_by_default(
         "build_npu_stage_vocab",
         lambda *args, **kwargs: pytest.fail("Direct backend upload has no eligible runner"),
     )
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     backend, _ = loader._upload_npu_backend(  # noqa: SLF001
         make_table(),
         device=torch.device("cpu"),
@@ -329,14 +329,15 @@ def test_readiness_accepts_normalized_reference_at_top_k_256(
     table = make_table(first_token_ids=np.asarray([1, 3, 4], dtype=np.int32))
 
     backend = _readiness_backend(_fused_candidate_set_op, table=table, top_k=256)
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     try:
-        loader._run_npu_readiness(  # noqa: SLF001
+        readiness.run_device_readiness(
             backend,
-            cases=loader._readiness_cases(table, 256),  # noqa: SLF001
+            cases=readiness.readiness_cases(table, 256),
             device=torch.device("cpu"),
             dtype=dtype,
             max_rows=2,
+            normalize_over_candidates=True,
         )
     finally:
         backend.close()
@@ -403,15 +404,16 @@ def test_readiness_rejects_unnormalized_logprobs(
         return tokens.to(torch.int32), logprobs.contiguous()
 
     backend = _readiness_backend(broken_op, table=table, top_k=2)
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
     try:
         with pytest.raises(RuntimeError, match="normalized reference"):
-            loader._run_npu_readiness(  # noqa: SLF001
+            readiness.run_device_readiness(
                 backend,
-                cases=loader._readiness_cases(table, 2),  # noqa: SLF001
+                cases=readiness.readiness_cases(table, 2),
                 device=torch.device("cpu"),
                 dtype=torch.float32,
                 max_rows=2,
+                normalize_over_candidates=True,
             )
     finally:
         backend.close()
@@ -446,16 +448,17 @@ def test_readiness_failure_closes_backend_and_preserves_exception(
         ),
         op=op,
     )
-    monkeypatch.setattr(loader, "_synchronize_current_npu_stream", lambda device: None)
-    cases = loader._readiness_cases(table, 2)  # noqa: SLF001
+    monkeypatch.setattr(readiness, "synchronize", lambda device: None)
+    cases = readiness.readiness_cases(table, 2)
     with pytest.raises(RuntimeError) as raised:
         try:
-            loader._run_npu_readiness(  # noqa: SLF001
+            readiness.run_device_readiness(
                 backend,
                 cases=cases,
                 device=torch.device("cpu"),
                 dtype=torch.float32,
                 max_rows=2,
+                normalize_over_candidates=True,
             )
         except BaseException:
             backend.close()

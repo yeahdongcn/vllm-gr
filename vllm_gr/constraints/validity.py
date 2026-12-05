@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import torch
 
+from vllm_gr.constraints.table import row_pair_keys
+
 
 def constraint_candidate_counts(
     sequence_group: torch.Tensor,
@@ -43,7 +45,7 @@ def constraint_candidate_counts(
     if prefix1_pair_keys.numel() == 0:
         return torch.zeros(row_count, dtype=torch.int64, device=device)
 
-    queries = first * vocab_size + second
+    queries = row_pair_keys(first, second, vocab_size)
     positions = torch.searchsorted(prefix1_pair_keys, queries, right=False)
     in_range = positions < prefix1_pair_keys.numel()
     safe_positions = positions.clamp(0, prefix1_pair_keys.numel() - 1)

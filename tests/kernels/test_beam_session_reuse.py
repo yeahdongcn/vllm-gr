@@ -15,7 +15,9 @@ from tests.kernels.beam_stage_test_utils import (
     metadata,
     runtime,
 )
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.context import (
+    CudaBeamAttentionContext as BeamAttentionContext,
+)
 from vllm_gr.v1.beam.dispatch import GRDeviceStateRef
 from vllm_gr.v1.beam.session import BeamSearchSession
 from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import get_stage_runner

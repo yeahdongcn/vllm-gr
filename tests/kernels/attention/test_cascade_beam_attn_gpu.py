@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 # Copyright contributors to the vLLM project
 # Adapted from https://github.com/vllm-project/vllm
-# ruff: noqa: E402
 
 
 import os
@@ -23,13 +22,19 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheGroupSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.worker.utils import allocate_kv_cache
 
-from vllm_gr.v1.attention.backends.beam_attn import (
-    BeamAttentionBackend,
-    BeamAttentionImpl,
-)
 from vllm_gr.v1.attention.backends.beam_attn_gpu import reshape_and_cache
-from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.beam_attn import (
+    CudaBeamAttentionBackend as BeamAttentionBackend,
+)
+from vllm_gr.v1.attention.backends.cuda.beam_attn import (
+    CudaBeamAttentionImpl as BeamAttentionImpl,
+)
+from vllm_gr.v1.attention.backends.cuda.context import (
+    CudaBeamAttentionContext as BeamAttentionContext,
+)
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    CudaBeamAttentionMetadata as BeamAttentionMetadata,
+)
 from vllm_gr.v1.beam.session import BeamSearchSession
 
 try:
@@ -431,7 +436,9 @@ def test_incremental_forward_append_reorder_matches_dense(
     from types import SimpleNamespace
 
     from tests.kernels.attention.cascade_beam_attn_utils import build_beam_attn_metadata
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
+    from vllm_gr.v1.attention.backends.cuda.beam_attn import (
+        CudaBeamAttentionImpl as BeamAttentionImpl,
+    )
 
     if not torch.cuda.is_available() or not is_fa_version_supported(2):
         pytest.skip("CUDA FlashAttention 2 is required")

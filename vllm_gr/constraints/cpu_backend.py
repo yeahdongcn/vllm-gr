@@ -11,14 +11,19 @@ from numpy.typing import NDArray
 
 from vllm_gr.constraints.backend import (
     INVALID_LOGIT,
+    BackendState,
     ConstraintBackendInfo,
     ConstraintMetadata,
     ConstraintOutput,
+    SelectionRequest,
+    SelectionResult,
     build_constraint_output,
+    metadata_from_request,
+    result_from_output,
     validate_select_inputs,
 )
 from vllm_gr.constraints.scoring import score_selected_tokens
-from vllm_gr.constraints.table import ConstraintTable
+from vllm_gr.constraints.table import ConstraintTable, trie_pair_key, trie_row
 from vllm_gr.constraints.validity import valid_mask_from_counts
 
 
@@ -35,6 +40,13 @@ class CPUConstraintBackend:
     @property
     def info(self) -> ConstraintBackendInfo:
         return self._info
+
+    @property
+    def state(self) -> BackendState:
+        return BackendState.CLOSED if self._closed else BackendState.READY
+
+    def select_request(self, logits: torch.Tensor, request: SelectionRequest) -> SelectionResult:
+        return result_from_output(self.select(logits, metadata_from_request(request)))
 
     def _require_table(self) -> ConstraintTable:
         if self._closed or self._table is None:
@@ -67,7 +79,8 @@ class CPUConstraintBackend:
                 if not 0 <= a < vocab_size:
                     allowed.append(empty1)
                     continue
-                row = a if trie_ids is None else int(trie_ids[index]) * vocab_size + a
+                trie_id = 0 if trie_ids is None else int(trie_ids[index])
+                row = trie_row(trie_id, vocab_size, a)
                 begin = int(table.prefix1_offsets[row])
                 end = int(table.prefix1_offsets[row + 1])
                 allowed.append(table.prefix1_values[begin:end])
@@ -82,8 +95,8 @@ class CPUConstraintBackend:
             if not (0 <= a < vocab_size and 0 <= b < vocab_size):
                 result.append(empty2)
                 continue
-            row = a if trie_ids is None else int(trie_ids[index]) * vocab_size + a
-            pair_key = row * vocab_size + b
+            trie_id = 0 if trie_ids is None else int(trie_ids[index])
+            pair_key = trie_pair_key(trie_id, vocab_size, a, b)
             position = int(np.searchsorted(table.prefix1_pair_keys, pair_key))
             if (
                 position >= table.prefix1_pair_keys.size

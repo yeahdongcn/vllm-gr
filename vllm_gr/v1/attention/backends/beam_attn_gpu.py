@@ -24,10 +24,10 @@ from vllm_gr.v1.attention.backends.beam_attention_state import (
     normalize_flash_attn_state,
 )
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-    BeamAttentionMetadata,
     require_beam_decode_session,
     resolve_beam_pool,
 )
+from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadata
 from vllm_gr.v1.beam.attention_pool import write_eager_step
 from vllm_gr.v1.forward_context import in_fresh_prefill_capture
 
@@ -331,7 +331,7 @@ def prefill_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: CudaBeamAttentionMetadata,
     sliding_window_size: list[int] | tuple[int, int] | None,
     scale: float,
     logits_soft_cap: float,
@@ -459,7 +459,7 @@ def validate_short_suffix_attention(
         )
 
 
-def _is_pure_beam_decode(attn_metadata: BeamAttentionMetadata, beam_width: int) -> bool:
+def _is_pure_beam_decode(attn_metadata: CudaBeamAttentionMetadata, beam_width: int) -> bool:
     """Only fuse batches whose complete output is one query per beam.
 
     For a fixed-membership multi-request batch, beam_width is the session's
@@ -480,7 +480,7 @@ def prefix_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: CudaBeamAttentionMetadata,
     *,
     scale: float,
     fa_version: int,
@@ -630,7 +630,7 @@ def cascade_attention(
     query: torch.Tensor,
     key_cache: torch.Tensor,
     value_cache: torch.Tensor,
-    attn_metadata: BeamAttentionMetadata,
+    attn_metadata: CudaBeamAttentionMetadata,
     sliding_window_size: list[int] | tuple[int, int] | None,
     scale: float,
     logits_soft_cap: float,

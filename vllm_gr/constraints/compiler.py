@@ -48,11 +48,8 @@ from vllm_gr.constraints.json_compiler import (
 from vllm_gr.constraints.table import (
     CONSTRAINT_TABLE_TENSOR_NAMES,
     MAX_CONSTRAINT_TABLE_BYTES,
+    validate_csr_tables,
 )
-from vllm_gr.ops.npu.rec_constrained_topk import MAX_TOP_K as MAX_TOP_K
-
-# ``MAX_TOP_K`` remains importable from this legacy module, but the NPU
-# operator boundary is its single source of truth.
 
 # Upper bound on the total device-table bytes a constraint resource may occupy.
 MAX_RESOURCE_BYTES = MAX_CONSTRAINT_TABLE_BYTES
@@ -193,41 +190,26 @@ def validate_resource_tables(resource: ConstraintTableResource) -> None:
         if array.dtype != want:
             raise ValueError(f"table {name}.dtype must be {want}, got {array.dtype}")
 
-    # CSR offset monotonicity and bounds.
-    if prefix1_offsets.shape != (vocab_size + 1,):
-        raise ValueError(
-            f"prefix1_offsets must have shape (vocab_size+1,), got {prefix1_offsets.shape}"
-        )
-    if len(prefix1_offsets) == 0 or prefix1_offsets[0] != 0:
-        raise ValueError("prefix1_offsets must start at zero")
-    if int(prefix1_offsets[-1]) != len(prefix1_values):
-        raise ValueError(
-            "prefix1_offsets end must equal the prefix1_values count "
-            f"({int(prefix1_offsets[-1])} != {len(prefix1_values)})"
-        )
-    if np.any(np.diff(prefix1_offsets) < 0):
-        raise ValueError("prefix1_offsets must be non-decreasing")
-
-    if len(prefix2_value_offsets) != len(prefix1_values) + 1:
-        raise ValueError(
-            "prefix2_value_offsets must have one entry per (s_a, s_b) pair plus the end"
-        )
-    if int(prefix2_value_offsets[0]) != 0:
-        raise ValueError("prefix2_value_offsets must start at zero")
-    if int(prefix2_value_offsets[-1]) != len(prefix2_values):
-        raise ValueError("prefix2_value_offsets end must equal the prefix2_values count")
-    if np.any(np.diff(prefix2_value_offsets) < 0):
-        raise ValueError("prefix2_value_offsets must be non-decreasing")
-
-    # Pair keys must be strictly increasing for binary search.
-    if len(prefix1_pair_keys) > 1 and np.any(np.diff(prefix1_pair_keys) <= 0):
-        raise ValueError("prefix1_pair_keys must be strictly increasing")
-
-    # Degree derived-consistency.  Note: degrees are NOT bounded by MAX_TOP_K;
-    # a prefix may have far more valid continuations than the per-row output
-    # top_k, and the operator's bucketed top-k handles that.  The top_k <= 256
-    # limit is a runtime/operator concern, validated at execution time.
-    derived1, derived2 = derive_degrees(prefix1_offsets, prefix2_value_offsets)
+    # One shared implementation with the artifact validator.
+    root_offsets = np.asarray([0, resource.first_token_ids.size], dtype=np.int32)
+    derived1, derived2 = validate_csr_tables(
+        first_token_ids=resource.first_token_ids,
+        prefix1_offsets=prefix1_offsets,
+        prefix1_values=prefix1_values,
+        prefix1_pair_keys=prefix1_pair_keys,
+        prefix2_value_offsets=prefix2_value_offsets,
+        prefix2_values=prefix2_values,
+        root_offsets=root_offsets,
+        vocab_size=vocab_size,
+        trie_count=1,
+        # Sparse resources preserve empty buckets and the input order and
+        # multiplicity of third tokens; the artifact loader stays strict.
+        require_positive_prefix2=False,
+        require_sorted_prefix2=False,
+    )
+    # Degrees are NOT bounded by the per-row top_k: a prefix may have far more
+    # valid continuations than one row emits, and the operator's bucketed top-k
+    # handles that.
     if resource.max_prefix1_degree != derived1:
         raise ValueError(
             f"max_prefix1_degree {resource.max_prefix1_degree} does not match "
@@ -238,51 +220,6 @@ def validate_resource_tables(resource: ConstraintTableResource) -> None:
             f"max_prefix2_degree {resource.max_prefix2_degree} does not match "
             f"derived degree {derived2} from prefix2_value_offsets"
         )
-
-    # Token IDs in-range.
-    for name, array in (
-        ("first_token_ids", resource.first_token_ids),
-        ("prefix1_values", prefix1_values),
-        ("prefix2_values", prefix2_values),
-    ):
-        if array.size and (array.min() < 0 or array.max() >= vocab_size):
-            raise ValueError(f"{name} contains an out-of-range token ID")
-
-    # Cross-table semantic relations that keep step 0 / 1 / 2 consistent.
-    first = resource.first_token_ids
-    if first.size and (np.any(np.diff(first) <= 0) or len(np.unique(first)) != len(first)):
-        raise ValueError("first_token_ids must be strictly increasing and unique")
-
-    # first_token_ids must be exactly the tokens whose CSR bucket has degree > 0.
-    # This comparison is unconditional: an empty first_token_ids must NOT be
-    # accepted when offsets have positive-degree buckets (it would silently
-    # disable the step-0 table while steps 1/2 still work).
-    offsets = prefix1_offsets
-    degree_mask = np.diff(offsets) > 0
-    active_tokens = np.flatnonzero(degree_mask)
-    if not np.array_equal(first, active_tokens):
-        raise ValueError(
-            "first_token_ids must exactly match the prefix1_offsets tokens with positive degree"
-        )
-
-    # pair_keys must align one-to-one with prefix1_values and follow the
-    # a_id * vocab_size + b_id formula for the owning CSR bucket.
-    if len(prefix1_pair_keys) != len(prefix1_values):
-        raise ValueError(
-            f"prefix1_pair_keys length {len(prefix1_pair_keys)} must equal "
-            f"prefix1_values length {len(prefix1_values)}"
-        )
-    if len(prefix1_values):
-        begins = offsets[:-1].astype(np.int64)
-        bucket_ids = np.repeat(np.arange(len(begins)), np.diff(offsets).astype(np.int64))
-        if len(bucket_ids) != len(prefix1_values):
-            raise ValueError("prefix1_offsets bucket lengths do not cover prefix1_values")
-        expected_keys = bucket_ids.astype(np.int64) * vocab_size + prefix1_values.astype(np.int64)
-        if not np.array_equal(expected_keys, prefix1_pair_keys):
-            raise ValueError(
-                "prefix1_pair_keys must equal a_id * vocab_size + b_id for their owning CSR bucket"
-            )
-
     if resource.total_bytes > MAX_RESOURCE_BYTES:
         raise ValueError(
             f"constraint table resource total_bytes {resource.total_bytes} exceeds "

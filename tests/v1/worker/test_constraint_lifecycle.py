@@ -35,6 +35,9 @@ class _Backend:
         self.close_calls = 0
         self.vocab_slice: tuple[int, int] | None = None
 
+    def disable_vocab_slice(self) -> None:
+        self.vocab_slice = None
+
     def close(self) -> None:
         self.close_calls += 1
 

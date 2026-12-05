@@ -121,7 +121,8 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
             set_graph_pool_id,
         )
         from vllm.forward_context import set_forward_context
-        from vllm.platforms import current_platform
+
+        from vllm_gr.platforms import get_vendor_platform
 
         custom_total_buckets = self.gr_settings.prefill_token_buckets is not None
         max_context_len = get_max_context_len(runner)
@@ -135,11 +136,15 @@ class GPUPrefillGraphRunner(BasePrefillGraphRunner):
             capture_num_reqs,
         )
 
-        pool = current_platform.get_global_graph_pool()
+        # vLLM caches the global graph pool per platform class; the GR Worker
+        # has put the GR platform in the slot, so read the vendor's pool to
+        # stay shared with vLLM's own graphs.
+        vendor_platform = get_vendor_platform()
+        pool = vendor_platform.get_global_graph_pool()
         if pool is not None:
             set_graph_pool_id(pool)
         else:
-            set_graph_pool_id(current_platform.graph_pool_handle())
+            set_graph_pool_id(vendor_platform.graph_pool_handle())
 
         sorted_buckets = sorted(self.buckets, reverse=True)
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -112,6 +113,51 @@ def test_sparse_files_bypass_truncation_check(tmp_path: Path) -> None:
         100 * 100000 + _sb_id(2),
     ]
     assert resource.prefix2_values.tolist() == [_sc_id(3), _sc_id(4), _sc_id(5)]
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_sparse_pair_with_empty_third_token_bucket_builds(tmp_path: Path) -> None:
+    """A stored pair with no third-token entry keeps a zero-length bucket.
+
+    The sparse builder accepts a pair listed in prefix1 but absent from
+    prefix2. Resource validation must stay non-decreasing-only so this remains
+    accepted, while the artifact loader keeps rejecting empty buckets.
+    """
+    prefix1 = tmp_path / "prefix1.json"
+    prefix2 = tmp_path / "prefix2.json"
+    prefix1.write_text('{"0": [1, 2]}')
+    prefix2.write_text('{"0,1": [3]}')
+    resource = build_constraint_tables_from_tokenizer(
+        _make_tokenizer(4096, 4096, 4096),
+        vocab_size=100000,
+        prefix1_file=str(prefix1),
+        prefix2_file=str(prefix2),
+    )
+    assert resource is not None
+    assert resource.prefix2_value_offsets.tolist() == [0, 1, 1]
+    assert resource.prefix2_values.tolist() == [_sc_id(3)]
+    assert resource.max_prefix2_degree == 1
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("third_tokens", [[3, 5], [5, 3], [3, 3]])  # type: ignore[misc]
+def test_sparse_third_token_bucket_preserves_input_order(
+    tmp_path: Path, third_tokens: list[int]
+) -> None:
+    prefix1 = tmp_path / "prefix1.json"
+    prefix2 = tmp_path / "prefix2.json"
+    prefix1.write_text('{"0": [1]}')
+    prefix2.write_text(json.dumps({"0,1": third_tokens}))
+    resource = build_constraint_tables_from_tokenizer(
+        _make_tokenizer(1, 2, 6),
+        vocab_size=100000,
+        prefix1_file=str(prefix1),
+        prefix2_file=str(prefix2),
+    )
+    assert resource is not None
+    assert resource.prefix2_values.tolist() == [_sc_id(token) for token in third_tokens]
+    assert resource.prefix2_value_offsets.tolist() == [0, len(third_tokens)]
+    assert resource.max_prefix2_degree == len(third_tokens)
 
 
 def test_fully_connected_uses_whole_universe() -> None:

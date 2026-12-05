@@ -672,7 +672,9 @@ def test_per_parent_widths_preserve_existing_candidate_width_wire_position() -> 
     assert raw[10] == [4, 2, 1]
     assert msgspec.msgpack.decode(encoded, type=BeamBatchParams) == params
 
-    previous = msgspec.msgpack.decode(msgspec.msgpack.encode(raw[:10]), type=BeamBatchParams)
+    previous: BeamBatchParams = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(raw[:10]), type=BeamBatchParams
+    )
     assert previous.candidate_width == 4
     assert previous.per_parent_beam_widths is None
 

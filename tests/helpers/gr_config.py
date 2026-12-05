@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 from vllm_gr.config import (
+    CONSTRAINT_TABLE_FORMAT,
     ConstraintBackendKind,
     ConstraintConfig,
     ConstraintMode,
@@ -19,6 +20,94 @@ from vllm_gr.config import (
     GRConfig,
 )
 from vllm_gr.config.models import DeploymentOptions
+from vllm_gr.platforms.interface import GRPlatform
+
+
+def test_platform(device: str | None) -> GRPlatform:
+    """Supply native defaults for the platform simulated by an EngineArgs test."""
+    from tests.helpers.ascend_platform import AscendGRPlatform
+    from tests.helpers.cuda_platform import CudaGRPlatform
+
+    if device == "cuda":
+        return CudaGRPlatform()
+    if device == "npu":
+        return AscendGRPlatform()
+
+    class GenericPlatform(GRPlatform):  # type: ignore[misc]
+        device_type = "cpu"
+
+        def get_gr_worker_cls(self) -> Any:
+            return "tests.fixtures.GenericWorker"
+
+    return GenericPlatform()
+
+
+setattr(test_platform, "__test__", False)
+
+
+def publish_test_limits(config: Any, device: str) -> None:
+    """Publish the simulated engine's platform capabilities for frontend tests."""
+    if not hasattr(config, "additional_config"):
+        config.additional_config = {}
+    device = device.split(":", 1)[0]
+    limits = test_platform(device).get_beam_limits(config)
+    if device not in ("cuda", "npu"):
+        limits = replace(limits, constraint_backend=None)
+    config.additional_config["vllm_gr_limits"] = asdict(limits)
+
+
+def config_host(additional_config: object | None = None) -> SimpleNamespace:
+    return SimpleNamespace(
+        additional_config={} if additional_config is None else additional_config,
+        scheduler_config=SimpleNamespace(async_scheduling=True, max_num_batched_tokens=8192),
+        cache_config=SimpleNamespace(block_size=16, user_specified_block_size=False),
+        model_config=SimpleNamespace(is_hybrid=False),
+        use_v2_model_runner=False,
+    )
+
+
+class OpaqueAdditionalConfig:
+    """Upstream-compatible non-mapping additional configuration."""
+
+    def compute_hash(self) -> str:
+        return "opaque-config"
+
+
+def fixed_beam_mapping(path: str, *, enabled: bool = True) -> dict[str, Any]:
+    return {
+        "gr": {
+            "beam_graph_enabled": True,
+            "beam_width": [32] * 3,
+            "candidate_width": [32] * 3,
+            "max_decode_steps": 3,
+            "constraint_mode": "table" if enabled else "none",
+            "constraint_table": {
+                "path": path,
+                "backend": "cpu",
+                "format": CONSTRAINT_TABLE_FORMAT,
+                "max_top_k": 128,
+                "digests": {"artifact": "sha256:" + "a" * 64, "tokenizer": "sha256:" + "b" * 64},
+            }
+            if enabled
+            else None,
+        }
+    }
+
+
+def stepped_table_mapping() -> dict[str, Any]:
+    return {
+        "gr": {
+            "beam_width": [64, 128, 128],
+            "candidate_width": [64] * 3,
+            "constraint_mode": "table",
+            "constraint_table": {
+                "path": "/tmp/constraint_table.safetensors",
+                "backend": "auto",
+                "max_top_k": 128,
+                "digests": {"artifact": "sha256:" + "a" * 64, "tokenizer": "sha256:" + "b" * 64},
+            },
+        }
+    }
 
 
 def table_constraint(*, max_top_k: int = 128) -> ConstraintConfig:
@@ -135,7 +224,7 @@ def npu_dynamic_engine_args(
         max_num_seqs=64,
         max_logprobs=beam_width,
         gpu_memory_utilization=0.5,
-        worker_extension_cls="tests.st.test_npu_dynamic_beam_st.DynamicBeamTestWorkerExtension",
+        worker_extension_cls="tests.e2e.test_dynamic_beam_npu.DynamicBeamTestWorkerExtension",
     )
     config["beam_graph_enabled"] = graph
     if not explicit_widths:

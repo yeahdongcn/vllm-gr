@@ -52,7 +52,7 @@ def _backends() -> tuple[CPUConstraintBackend, NPUConstraintBackend]:
         ),
         op=op,
     )
-    npu._mark_ready()  # noqa: SLF001
+    npu.mark_ready()
     return cpu, npu
 
 

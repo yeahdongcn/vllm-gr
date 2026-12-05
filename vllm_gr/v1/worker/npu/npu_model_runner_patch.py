@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Callable
 from functools import wraps
 from time import perf_counter
@@ -22,17 +21,16 @@ from vllm_gr.config.models import (
     configured_constraint_mode,
     deployment_for,
 )
+from vllm_gr.platforms.ascend.decode import create_beam_context
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
     _beam_graph_enabled_for_run,
-    _create_beam_context,
 )
 from vllm_gr.v1.worker.model_runner_contracts import (
     _WORKER_DETERMINE_PATCH_MARKER,
     _WORKER_MODEL_FORWARD_PATCH_MARKER,
     _WORKER_PREPARE_PATCH_MARKER,
     _WORKER_SAMPLE_TOKENS_PATCH_MARKER,
-    is_worker_runner_patched,
 )
 from vllm_gr.v1.worker.npu.npu_model_runner_inputs import (
     InputBatchProxy,
@@ -219,18 +217,12 @@ def make_patched_sample_tokens_npu(_orig_sample_tokens):
     return patched_sample_tokens
 
 
-def _npu_xllm_decode_mode_active() -> bool:
-    """True iff the NPU decode execution mode resolves to the fused xllm path.
-
-    Only the xllm fused path is graph-safe: the cascade NPU path slices the
-    beam pool with host-int decode_step values (beam_attn_npu.py), which a
-    captured graph would freeze.  Resolved lazily through the same
-    per-process cache the attention backend uses (``_get_npu_decode_execution``).
-    """
+def _npu_xllm_decode_mode_active(runner: Any) -> bool:
+    """The fused xllm path reads dynamic decode steps during graph replay."""
     try:
-        from vllm_gr.v1.attention.backends.beam_attn import _get_npu_decode_execution
+        from vllm_gr.platforms.ascend.decode import engine_mode
 
-        return _get_npu_decode_execution() == "xllm"
+        return engine_mode(runner.vllm_config) == "xllm"
     except Exception:
         return False
 
@@ -377,7 +369,7 @@ def make_patched_determine_batch_execution_and_padding_npu(_orig_determine):
 
         # Only the fused xllm path is graph-safe on NPU (the cascade path
         # bakes host-int pool slices; see _npu_xllm_decode_mode_active).
-        if not _npu_xllm_decode_mode_active():
+        if not _npu_xllm_decode_mode_active(self):
             return _npu_graph_fallback(self, result, "unsupported_decode_mode")
 
         # Exact-width gate: compare the UNPADDED scheduled token count
@@ -474,7 +466,7 @@ def _capture_create_dummy_context_npu(
         dynamic_beam_widths=(width, width, width) if width != int(gr_cfg.beam_max_width) else None,
     )
     if context is None:
-        context = _create_beam_context(runner, gr_cfg, max_batch=batch_size)
+        context = create_beam_context(runner, gr_cfg, max_batch=batch_size)
         if getattr(gr_cfg, "beam_graph_widths", None) is not None:
             from vllm_gr.v1.beam.dynamic_width import (
                 initialize_packed_stage_pools,
@@ -660,9 +652,7 @@ def _capture_beam_decode_graph_width(runner, width: int) -> bool:
     """
     from vllm.compilation.monitor import set_cudagraph_capturing_enabled
 
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     gr_cfg = _get_gr_config(runner)
     if not gr_cfg.beam_graph_active:
@@ -671,7 +661,7 @@ def _capture_beam_decode_graph_width(runner, width: int) -> bool:
     # Only the fused xllm execution path is graph-safe on NPU (the cascade
     # path slices the beam pool with host-int decode_step values, which a
     # captured graph would freeze).
-    if not _npu_xllm_decode_mode_active():
+    if not _npu_xllm_decode_mode_active(runner):
         logger.info(
             "vllm-gr: beam decode ACL graph requires the xllm decode execution "
             "mode; Beam FULL graph will not be used"
@@ -852,9 +842,7 @@ def _retained_npu_suffix_kv_bytes(runner: Any) -> int:
 
 def capture_beam_decode_graph(runner: Any) -> bool:
     """Capture configured widths over private graphs and stable suffix banks."""
-    from vllm_gr.v1.worker.gr_context import (
-        _get_gr_config,
-    )
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     config = _get_gr_config(runner)
     if not config.beam_graph_active:
@@ -884,25 +872,6 @@ def capture_beam_decode_graph(runner: Any) -> bool:
             _retained_npu_suffix_kv_bytes(runner) / (1024 * 1024),
         )
     return captured
-
-
-def discover_worker_runners() -> tuple[tuple[str, type], ...]:
-    """Discover NPUModelRunner through vLLM-Ascend's supported entry point."""
-    try:
-        # worker initializes vllm_ascend.ops before importing model_runner_v1.
-        from vllm_ascend.worker.worker import NPUModelRunner
-    except ImportError as exc:
-        logger.warning(
-            "Failed to import NPUModelRunner through "
-            "vllm_ascend.worker.worker; skipping "
-            "vllm-gr NPU beam-search runner patches for this attempt. "
-            "The vLLM-Ascend NPU runtime itself is not disabled. "
-            "ImportError: %s",
-            exc,
-        )
-        logger.debug("NPUModelRunner import traceback", exc_info=True)
-        return ()
-    return (("NPUModelRunner", NPUModelRunner),)
 
 
 make_patched_prepare_inputs = make_patched_prepare_inputs_npu
@@ -1131,19 +1100,16 @@ def capture_prefill_graphs(runner) -> None:
 make_patched_model_forward = make_patched_model_forward_npu
 
 
-def is_patched(runner_class: type) -> bool:
-    from vllm_gr.v1.worker.runner_lifecycle import has_runner_lifecycle
+def graph_runtime_stats(runner: Any) -> dict[str, Any]:
+    """Report the Ascend graph state without teaching shared diagnostics its layout."""
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
 
-    return is_worker_runner_patched(runner_class) and has_runner_lifecycle(runner_class, __name__)
-
-
-def install() -> None:
-    """Install the Ascend runner after its native worker initializes device ops."""
-    from vllm_gr.v1.beam.batch_contracts import SUPPORTED_BEAM_BATCH_SIZES
-    from vllm_gr.v1.worker.model_runner_patch import install_v1_worker_hooks
-
-    install_v1_worker_hooks(
-        sys.modules[__name__],
-        constraint_max_batch=max(SUPPORTED_BEAM_BATCH_SIZES),
-        implementation_id=__name__,
-    )
+    return {
+        "beam_graph_batch_size": int(_get_gr_config(runner).beam_graph_batch_size),
+        "captured_shapes": sorted(
+            tuple(int(value) for value in shape)
+            for shape in getattr(runner, "_gr_npu_beam_graph_shapes", ())
+        ),
+        "fallbacks": int(getattr(runner, "_beam_graph_fallback_count", 0)),
+        "fallback_reasons": dict(getattr(runner, "_beam_graph_fallback_reasons", {})),
+    }

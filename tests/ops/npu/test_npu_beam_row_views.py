@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from tests.helpers.paths import REPO_ROOT
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 
 
 class _MockNPUTensor(torch.Tensor):  # type: ignore[misc]
@@ -55,7 +56,7 @@ def row_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 def _metadata(rows: int) -> SimpleNamespace:
     return SimpleNamespace(
-        npu_prefix_rows_are_identity=True,
+        prefix_rows_are_identity=True,
         is_beam_decode=True,
         std_indices=None,
         num_actual_tokens=rows,
@@ -98,7 +99,7 @@ def test_xllm_rejects_invalid_beam_state_before_dispatch(
     match = "one query token" if error is ValueError else "active beam session"
     with pytest.raises(error, match=match):
         row_module.cascade_attention(
-            tensor, tensor, tensor, tensor, metadata, None, 1.0, 0.0, 2, beam_pool=object()
+            tensor, tensor, tensor, tensor, metadata, None, 1.0, 0.0, beam_pool=object()
         )
     fused.assert_not_called()
     cascade.assert_not_called()
@@ -133,7 +134,7 @@ def test_xllm_valid_batches_keep_fused_or_cascade_routing(
     monkeypatch.setattr(row_module.beam_attn_npu, "cascade_attention", cascade)
     tensor = torch.empty(0)
     row_module.cascade_attention(
-        tensor, tensor, tensor, tensor, metadata, window, 1.0, 0.0, 2, beam_pool=pool
+        tensor, tensor, tensor, tensor, metadata, window, 1.0, 0.0, beam_pool=pool
     )
     if case in {"eligible", "no_window"}:
         fused.assert_called_once_with(
@@ -150,7 +151,6 @@ def test_xllm_valid_batches_keep_fused_or_cascade_routing(
             window,
             1.0,
             0.0,
-            2,
             s_aux=None,
             alibi_slopes=None,
             beam_pool=pool,
@@ -297,7 +297,7 @@ def test_npu_unproved_or_unsupported_layout_keeps_gather(row_module: ModuleType,
     tensor = base[:4]
     metadata = _metadata(4)
     if case == "unproved":
-        metadata.npu_prefix_rows_are_identity = False
+        metadata.prefix_rows_are_identity = False
         metadata.prefix_indices = torch.tensor([3, 1, 2, 0])
     elif case == "mixed":
         metadata.std_indices = torch.tensor([0])
@@ -539,7 +539,7 @@ def test_unsupported_shared_kv_keeps_original_gather_dispatch(
 
 
 def test_cuda_forward_keeps_original_kv_gather(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm_gr.v1.attention.backends import beam_attn
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
     calls: dict[str, torch.Tensor] = {}
 
@@ -554,9 +554,8 @@ def test_cuda_forward_keeps_original_kv_gather(monkeypatch: pytest.MonkeyPatch) 
         cascade_attention=lambda **_kwargs: None,
         select_beam_rows=forbid_select,
     )
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: execution)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
+    for name, function in vars(execution).items():
+        monkeypatch.setattr(beam_attn_gpu, name, function, raising=False)
     pool = SimpleNamespace(unshared_key=torch.empty(1), unshared_value=torch.empty(1))
     session = SimpleNamespace(
         is_active=True,
@@ -568,7 +567,7 @@ def test_cuda_forward_keeps_original_kv_gather(monkeypatch: pytest.MonkeyPatch) 
     metadata = _metadata(4)
     metadata.beam_session = session
     metadata.suffix_max_q_len = 1
-    impl = object.__new__(beam_attn.BeamAttentionImpl)
+    impl = object.__new__(CudaBeamAttentionImpl)
     impl.kv_sharing_target_layer_name = None
     impl.kv_cache_dtype = "auto"
     impl.sliding_window = (-1, -1)

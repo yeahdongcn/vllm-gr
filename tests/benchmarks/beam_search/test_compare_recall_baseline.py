@@ -3,12 +3,19 @@
 """CPU checks for repeated OneRec accuracy-gate aggregation."""
 
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from benchmarks.beam_search.compare_recall_baseline import TASKS, summarize
-from tests.helpers.beam_recall import make_repeated_results, set_sid_recall
+from tests.benchmarks.beam_search.beam_recall import (
+    make_repeated_results,
+    set_sid_recall,
+)
+from tests.helpers.paths import REPO_ROOT
 
 
 def test_ten_repeats_report_variation_and_confirm_task_specific_regression(
@@ -75,6 +82,120 @@ def test_repeated_gate_rejects_changed_sample_identity(
     file.write_text(json.dumps(metrics), encoding="utf-8")
     with pytest.raises(ValueError, match="run 2/ad: input differs from run 1: sample_ids"):
         summarize(tmp_path, 10)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_recall_ignores_runtime_artifact_metadata_when_workload_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch)
+    candidate, result, _, _ = summarize(tmp_path, 3)
+    candidate["source_ci"] = {"calibration_repeats": 3}
+    candidate["calibration_sid_recall32"] = {
+        task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
+    }
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(candidate), encoding="utf-8")
+    for run in (1, 2, 3):
+        for task in TASKS:
+            path = tmp_path / "runs" / f"run-{run:02d}" / task / f"model_{task}_bw128_bs4_1000.json"
+            metrics = json.loads(path.read_text(encoding="utf-8"))
+            metrics["artifact_digest"] = f"artifact-{run}"
+            metrics["tokenizer_digest"] = f"tokenizer-{run}"
+            path.write_text(json.dumps(metrics), encoding="utf-8")
+    _, result, _, failures = summarize(tmp_path, 3, baseline)
+    assert failures == []
+    assert (
+        result["runs"][1]["tasks"]["video"]["runtime_identities"]["artifact_digest"] == "artifact-2"
+    )
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "key", ["constraint_workload_digest", "prompt_workload_digest"]
+)
+def test_recall_rejects_changed_workload_against_the_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch)
+    candidate, result, _, _ = summarize(tmp_path, 3)
+    candidate["source_ci"] = {"calibration_repeats": 3}
+    candidate["calibration_sid_recall32"] = {
+        task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
+    }
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(candidate), encoding="utf-8")
+    path = tmp_path / "runs/run-01/video/model_video_bw128_bs4_1000.json"
+    metrics = json.loads(path.read_text(encoding="utf-8"))
+    metrics[key] = "sha256:" + "c" * 64
+    path.write_text(json.dumps(metrics), encoding="utf-8")
+    with pytest.raises(ValueError, match=f"video: baseline input differs: {key}"):
+        summarize(tmp_path, 1, baseline)
+    del metrics[key]
+    path.write_text(json.dumps(metrics), encoding="utf-8")
+    with pytest.raises(ValueError, match=f"missing or invalid {key}"):
+        summarize(tmp_path, 1, baseline)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "accelerator,selected,regression",
+    [
+        ("NVIDIA L4", "NVIDIA L4", False),
+        (" nvidia a100-pcie-40gb ", "NVIDIA A100-PCIE-40GB", True),
+    ],
+)
+def test_recall_selects_the_measured_gpu_baseline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    accelerator: str,
+    selected: str,
+    regression: bool,
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch, accelerator=accelerator)
+    candidate, result, _, _ = summarize(tmp_path, 3)
+    candidate["schema_version"] = 2
+    candidate["source_ci"] = {"calibration_repeats": 3}
+    calibration = {
+        task: [run["tasks"][task]["recall@32"] for run in result["runs"]] for task in TASKS
+    }
+    # The first configured GPU has a higher floor. Selecting by insertion
+    # order would incorrectly fail L4 and report the wrong reference.
+    candidate["hardware_baselines"] = {}
+    for model, floor in (("NVIDIA A100-PCIE-40GB", 0.05), ("NVIDIA L4", calibration["video"][0])):
+        candidate["hardware_baselines"][model] = {
+            "runtime_provenance": {**candidate["runtime_provenance"], "accelerator": model},
+            "tasks": {"video": {"recall@32": floor}},
+            "calibration_sid_recall32": {**calibration, "video": [floor] * 3},
+        }
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps(candidate), encoding="utf-8")
+    _, report, summary, failures = summarize(tmp_path, 1, baseline)
+    assert report["baseline_hardware"] == selected
+    assert report["confirmation_required"] is regression
+    assert not failures
+    assert f"Selected baseline: {selected}." in summary
+    _, _, _, failures = summarize(tmp_path, 3, baseline)
+    assert bool(failures) is regression
+
+
+@pytest.mark.l1  # type: ignore[misc]
+@pytest.mark.parametrize("schema", [1, 2])  # type: ignore[misc]
+def test_recall_never_uses_another_gpu_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schema: int
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch, accelerator="NVIDIA H200")
+    profile, _, _, _ = summarize(tmp_path, 3)
+    profile["runtime_provenance"]["accelerator"] = "NVIDIA L4"
+    baseline = (
+        profile
+        if schema == 1
+        else {"schema_version": 2, "hardware_baselines": {"NVIDIA L4": profile}}
+    )
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+    with pytest.raises(ValueError, match="accelerator.*NVIDIA H200"):
+        summarize(tmp_path, 1, path)
 
 
 @pytest.mark.parametrize("calibration_repeats", [3, 10])  # type: ignore[misc]
@@ -148,6 +269,45 @@ def test_graph_profile_comes_from_metrics_and_requires_b4_replay(
     path.write_text(json.dumps(metrics), encoding="utf-8")
     with pytest.raises(ValueError, match="B=4 graph execution"):
         summarize(tmp_path, 1)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_recall_baseline_schema_rejects_boolean_and_null_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    make_repeated_results(tmp_path, monkeypatch)
+    profile, _, _, _ = summarize(tmp_path, 3)
+    path = tmp_path / "baseline.json"
+    profile["schema_version"] = True
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported Recall baseline schema"):
+        summarize(tmp_path, 1, path)
+
+    profile["schema_version"] = 1
+    profile["runtime_provenance"] = None
+    path.write_text(json.dumps(profile), encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid or duplicate accelerator"):
+        summarize(tmp_path, 1, path)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_compare_recall_script_runs_without_the_tests_package(tmp_path: Path) -> None:
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "benchmarks/beam_search/compare_recall_baseline.py"),
+            "--help",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "No module named 'tests'" not in completed.stderr
 
 
 def test_different_tasks_dipping_in_different_rounds_do_not_fail(
