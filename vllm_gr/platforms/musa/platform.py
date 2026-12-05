@@ -63,8 +63,6 @@ class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
         return EagerBeamAttention()
 
     def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
-        from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (
-            GPUPrefillGraphRunner,
-        )
+        from vllm_gr.v1.worker.musa.prefill_graph_runner import MUSAPrefillGraphRunner
 
-        return GPUPrefillGraphRunner
+        return MUSAPrefillGraphRunner
