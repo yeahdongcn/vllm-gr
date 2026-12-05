@@ -65,4 +65,7 @@ and verifies atomic dispatch. Atomic batches use a shared generation budget.
 | Decode graph and combined prefill/decode graphs | Validated offline on one S5000 with full-vocabulary Beam, width 8 and execution buckets 1 and 2 |
 | ModelRunner V2 and multi-GPU | Pending |
 
+See [MUSA feature compatibility](feature_compatibility.md#moore-threads-musa) for
+execution limits and validated serving modes.
+
 For table format and catalog preparation, see the [OneRec model guide](../models/onerec.md).
