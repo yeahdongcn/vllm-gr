@@ -63,7 +63,7 @@ def test_synchronous_beam_requires_eager_musa_v1_full_vocabulary(
     GRConfig(
         beam_max_width=4,
         beam_worker_decision=True,
-        constraint=ConstraintConfig(mode=mode),
+        constraint=ConstraintConfig(mode=mode) if mode is not None else None,
     ).write_to_vllm_config(config)
     if supported:
         validate_gr_execution_config(config)
