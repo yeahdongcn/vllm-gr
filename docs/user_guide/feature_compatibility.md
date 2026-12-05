@@ -33,12 +33,28 @@ CPU packages support packaging and host checks only.
 The [OneRec on MUSA quickstart](musa_quickstart.md) uses vLLM-MUSA 0.32.0,
 ModelRunner V1, and one S5000 with CUSTOM attention and asynchronous scheduling.
 
+Use fixed widths, unchunked Prefill, and asynchronous scheduling on this
+path. MUSA rejects request-level `dynamic_beam_widths` and `gr.result_width`.
+Radix Top-K, LM head slicing, and the CUDA Beam attention fast paths apply on
+CUDA. Use CUSTOM attention for MUSA and omit per-token `logprobs` from GR Beam
+HTTP requests.
+
 | Feature | Validated configuration |
 | --- | --- |
-| Full-vocabulary Beam | OneRec-1.7B, width 2, eager HTTP |
-| Catalog-constrained Beam | OneRec-1.7B, width 2, three SID components, offline and eager HTTP. Two concurrent clients used a single-request execution bucket. |
+| Full-vocabulary Beam | OneRec-1.7B, fixed width 2, offline and eager HTTP |
+| Catalog-constrained Beam | OneRec-1.7B, fixed width 2, three SID components, offline and eager HTTP with a single catalog. Two concurrent clients used a single-request execution bucket. |
+| Atomic HTTP batches | Two prompts in one request, in either input order, for full-vocabulary and catalog Beam |
+| Wider Beam graphs | OneRec-1.7B full-vocabulary Beam, width 8, with Decode-only and combined Prefill and Decode graphs. Validated offline and over HTTP with execution buckets 1 and 2. |
+| Experimental gRPC | OneRec-1.7B token-input `GenerateBatch` smoke at width 2, with full-vocabulary and single-catalog eager Beam |
 | GR decode and prefill graphs | OneRec-1.7B offline, full-vocabulary Beam, width 2 and execution bucket 1 |
 | ModelRunner V2 and multi-GPU | Validation pending |
+
+Set `gr.prefill_token_buckets` to cover the scheduled Prefill token counts.
+Close scores can change Beam ranking across execution modes. Distinct
+configured candidate widths, Multi-Trie request routing, and checkpoint
+updates still need S5000 serving validation. The
+[MUSA roadmap](https://github.com/vllm-project/vllm-gr/issues/894) tracks
+separate changes for ModelRunner V2, distributed Beam, and synchronous scheduling.
 
 ## How to read this matrix
 
