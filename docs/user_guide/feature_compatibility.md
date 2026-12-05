@@ -48,7 +48,7 @@ HTTP requests.
 | Experimental gRPC | OneRec-1.7B token-input `GenerateBatch` smoke at width 2, with full-vocabulary and single-catalog eager Beam |
 | GR decode and prefill graphs | OneRec-1.7B offline, full-vocabulary Beam, width 2 and execution bucket 1 |
 | Eager tensor parallelism | OneRec-1.7B on two S5000s, ModelRunner V1, one node, multiprocessing, and custom all-reduce disabled. See the [TP2 configuration and numerical results](musa_quickstart.md#eager-tensor-parallelism). |
-| TP2 Beam graphs | Experimental on two S5000s with ModelRunner V1 and full-vocabulary Beam. See [TP2 graph settings and numerical results](musa_quickstart.md#experimental-tp2-beam-graphs). |
+| TP2 Beam graphs | Experimental on two S5000s with ModelRunner V1. Offline width-2 coverage includes full-vocabulary Beam and a four-entry catalog. See [TP2 graph settings and numerical results](musa_quickstart.md#experimental-tp2-beam-graphs). |
 | ModelRunner V2 | Validation pending in this stack |
 
 Set `gr.prefill_token_buckets` to cover the scheduled Prefill token counts.

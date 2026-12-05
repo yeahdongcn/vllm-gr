@@ -64,7 +64,7 @@ and verifies atomic dispatch. Atomic batches use a shared generation budget.
 | Atomic Beam HTTP | Two prompts in one batch, in both input orders, for full-vocabulary and catalog modes |
 | Decode graph and combined prefill/decode graphs | Validated offline on one S5000 with full-vocabulary Beam, width 8 and execution buckets 1 and 2 |
 | Eager TP2 | Catalog and full-vocabulary Beam with ModelRunner V1 and multiprocessing |
-| TP2 Beam graphs | Experimental for full-vocabulary Beam with ModelRunner V1 |
+| TP2 Beam graphs | Experimental for full-vocabulary and catalog Beam with ModelRunner V1 |
 | ModelRunner V2 | Pending in this stack |
 
 See [MUSA feature compatibility](feature_compatibility.md#moore-threads-musa) for
@@ -95,11 +95,18 @@ Single and atomic batches agreed within each TP setting.
 
 On the same single-node TP2 setup, drop `--enforce-eager` and pass
 `--gr.beam_graph_enabled true` for Decode graph capture. For combined Prefill
-and Decode graphs, also set `--gr.prefill_graph_enabled true`. The full-vocabulary
-OneRec-1.7B width-2 smoke uses `--gr.prefill_token_buckets '[16,32]'` and
+and Decode graphs, also set `--gr.prefill_graph_enabled true`. The
+OneRec-1.7B width-2 smokes use `--gr.prefill_token_buckets '[16,32]'` and
 `--gr.prefill_kv_bound 128`.
 
 Both ranks agree before replay. If their replay plans differ, both use eager.
-In the width-2 smoke, combined graphs preserved the eager ranking. Decode-only
-graphs reversed the order of the same two SIDs on one prompt after the BF16
-logits changed. TP2 graph coverage currently uses full-vocabulary Beam.
+In the full-vocabulary smoke, combined graphs preserved the eager ranking.
+Decode-only graphs reversed the order of the same two SIDs on one prompt
+after the BF16 logits changed.
+
+With a four-entry catalog, eager, Decode-only and combined execution all
+matched the CPU FP32 SID rankings for single prompts and both atomic prompt
+orders. The catalog check used the offline API with execution buckets 1 and 2
+and observed replays on both ranks for each enabled stage. The maximum
+cumulative score differences from TP2 eager were 0.211 for Decode-only and
+0.284 for combined execution.
