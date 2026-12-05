@@ -50,9 +50,11 @@ HTTP requests.
 | ModelRunner V2 and multi-GPU | Validation pending |
 
 Set `gr.prefill_token_buckets` to cover the scheduled Prefill token counts.
-Close scores can change Beam ranking across execution modes. Distinct
-configured candidate widths, Multi-Trie request routing, and checkpoint
-updates still need S5000 serving validation. The
+Close scores can change Beam ranking across execution modes. Offline V1
+Beam smoke-tested two disjoint v2 tries with per-prompt routing, including
+reversed two-prompt batches. Eager and Decode graph both passed at width 4
+with startup `candidate_width` schedules `[4, 4, 4]` and `[4, 2, 1]`.
+Multi-Trie HTTP routing and checkpoint updates need S5000 validation. The
 [MUSA roadmap](https://github.com/vllm-project/vllm-gr/issues/894) tracks
 separate changes for ModelRunner V2, distributed Beam, and synchronous scheduling.
 
