@@ -10,6 +10,7 @@ import pytest
 from tests.helpers.gr_config import test_platform
 from vllm_gr.config import (
     ConstraintConfig,
+    ConstraintMode,
     GRConfig,
 )
 from vllm_gr.config.execution import validate_gr_execution_config
@@ -37,6 +38,38 @@ def test_v1_requires_native_async() -> None:
     validate_gr_execution_config(config)
     config.device_config = SimpleNamespace(device="npu")
     validate_gr_execution_config(config)
+
+
+@pytest.mark.parametrize(
+    ("device", "eager", "v2", "mode", "supported"),
+    [
+        ("musa", True, False, ConstraintMode.NONE, True),
+        ("cuda", True, False, ConstraintMode.NONE, False),
+        ("musa", False, False, ConstraintMode.NONE, False),
+        ("musa", True, True, ConstraintMode.NONE, False),
+        ("musa", True, False, None, False),
+    ],
+)
+def test_synchronous_beam_requires_eager_musa_v1_full_vocabulary(
+    device: str, eager: bool, v2: bool, mode: ConstraintMode | None, supported: bool
+) -> None:
+    config = SimpleNamespace(
+        additional_config={},
+        device_config=SimpleNamespace(device_type=device),
+        model_config=SimpleNamespace(enforce_eager=eager),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
+        use_v2_model_runner=v2,
+    )
+    GRConfig(
+        beam_max_width=4,
+        beam_worker_decision=True,
+        constraint=ConstraintConfig(mode=mode) if mode is not None else None,
+    ).write_to_vllm_config(config)
+    if supported:
+        validate_gr_execution_config(config)
+    else:
+        with pytest.raises(ValueError, match="async_scheduling=True"):
+            validate_gr_execution_config(config)
 
 
 def test_v1_npu_startup_routes_to_acl_graph_capture(

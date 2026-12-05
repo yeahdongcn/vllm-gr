@@ -4,7 +4,7 @@
 
 from typing import Any
 
-from vllm_gr.config.models import GRConfig
+from vllm_gr.config.models import ConstraintMode, GRConfig, configured_constraint_mode
 
 
 def require_beam_config(config: object) -> None:
@@ -18,10 +18,23 @@ def validate_gr_execution_config(config: Any) -> None:
     validate_gr_execution_runtime(config)
 
 
+def supports_synchronous_beam(config: Any) -> bool:
+    device = getattr(config, "device_config", None)
+    model = getattr(config, "model_config", None)
+    return (
+        getattr(device, "device_type", None) == "musa"
+        and getattr(model, "enforce_eager", False) is True
+        and not getattr(config, "use_v2_model_runner", False)
+        and configured_constraint_mode(GRConfig.from_vllm_config(config)) is ConstraintMode.NONE
+    )
+
+
 def validate_gr_execution_runtime(config: Any) -> None:
     """Validate runtime capabilities after the persistent protocol is admitted."""
-    if not config.scheduler_config.async_scheduling:
-        raise ValueError("Asynchronous scheduling requires async_scheduling=True")
+    if not config.scheduler_config.async_scheduling and not supports_synchronous_beam(config):
+        raise ValueError(
+            "Beam requires async_scheduling=True except for eager, full-vocabulary MUSA ModelRunner V1"
+        )
     if getattr(config.scheduler_config, "enable_chunked_prefill", False):
         raise ValueError("beam_search requires enable_chunked_prefill=False")
     if getattr(config.scheduler_config, "long_prefill_token_threshold", 0):
