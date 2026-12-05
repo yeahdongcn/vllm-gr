@@ -47,7 +47,8 @@ HTTP requests.
 | Wider Beam graphs | OneRec-1.7B full-vocabulary Beam, width 8, with Decode-only and combined Prefill and Decode graphs. Validated offline and over HTTP with execution buckets 1 and 2. |
 | Experimental gRPC | OneRec-1.7B token-input `GenerateBatch` smoke at width 2, with full-vocabulary and single-catalog eager Beam |
 | GR decode and prefill graphs | OneRec-1.7B offline, full-vocabulary Beam, width 2 and execution bucket 1 |
-| ModelRunner V2 and multi-GPU | Validation pending |
+| Eager tensor parallelism | OneRec-1.7B on two S5000s, ModelRunner V1, one node, multiprocessing, and custom all-reduce disabled. See the [TP2 configuration and numerical results](musa_quickstart.md#eager-tensor-parallelism). |
+| Multi-GPU Beam graphs and ModelRunner V2 | Validation pending |
 
 Set `gr.prefill_token_buckets` to cover the scheduled Prefill token counts.
 Close scores can change Beam ranking across execution modes. Offline V1

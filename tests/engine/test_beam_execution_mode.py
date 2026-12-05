@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.helpers.gr_config import test_platform
+from tests.helpers.gr_config import set_deployment, test_platform
 from vllm_gr.config import (
     ConstraintConfig,
     GRConfig,
@@ -37,6 +37,46 @@ def test_v1_requires_native_async() -> None:
     validate_gr_execution_config(config)
     config.device_config = SimpleNamespace(device="npu")
     validate_gr_execution_config(config)
+
+
+@pytest.mark.l1  # type: ignore[misc]
+def test_musa_beam_tp2_requires_local_eager_v1_mp() -> None:
+    config = SimpleNamespace(
+        additional_config={},
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        device_config=SimpleNamespace(device_type="musa"),
+        model_config=SimpleNamespace(enforce_eager=True),
+        use_v2_model_runner=False,
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            distributed_executor_backend="mp",
+            nnodes=1,
+            disable_custom_all_reduce=True,
+        ),
+    )
+    GRConfig(
+        beam_max_width=4, beam_worker_decision=True, constraint=ConstraintConfig()
+    ).write_to_vllm_config(config)
+    set_deployment(config, prefill_graph_enabled=False)
+    validate_gr_execution_config(config)
+    invalid = (
+        (config.device_config, "device_type", "cuda"),
+        (config.parallel_config, "tensor_parallel_size", 4),
+        (config.parallel_config, "distributed_executor_backend", "ray"),
+        (config.parallel_config, "nnodes", 2),
+        (config.parallel_config, "disable_custom_all_reduce", False),
+        (config.model_config, "enforce_eager", False),
+        (config, "use_v2_model_runner", True),
+    )
+    for target, field, bad_value in invalid:
+        valid = getattr(target, field)
+        setattr(target, field, bad_value)
+        with pytest.raises(ValueError, match="requires TP=1"):
+            validate_gr_execution_config(config)
+        setattr(target, field, valid)
+    set_deployment(config, prefill_graph_enabled=True)
+    with pytest.raises(ValueError, match="disabled Prefill graph"):
+        validate_gr_execution_config(config)
 
 
 def test_v1_npu_startup_routes_to_acl_graph_capture(

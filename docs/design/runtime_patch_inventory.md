@@ -171,6 +171,10 @@ EngineCore admits grouped submissions and routes their terminal results and
 retirement acknowledgements. Native socket dispatch and output collection must
 keep ordinary requests progressing alongside GR work.
 
+For eager MUSA Beam with TP=2, EngineCore selects a multiprocessing executor
+that checks Beam stage and retirement receipts from both workers. Native
+requests in the same engine continue to use the upstream output-rank path.
+
 ### GR-PATCH-010 — Scheduler Beam Override
 
 Scope: `core`; backend ID: `null`
