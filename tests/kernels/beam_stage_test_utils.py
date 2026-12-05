@@ -18,6 +18,7 @@ from vllm_gr.config import SUPPORTED_BEAM_BATCH_SIZES, GRConfig
 from vllm_gr.config.models import DEFAULT_DEPLOYMENT
 from vllm_gr.constraints.loader import _upload_cuda_backend
 from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
 from vllm_gr.v1.attention.backends.cuda.context import (
     CudaBeamAttentionContext as BeamAttentionContext,
@@ -137,6 +138,7 @@ def runtime(
         (BeamRequestBinding("session-0", 0, "session-0", 0, 0, 0),),
         None if unconstrained else backend,
         hooks=hooks_cls(worker),
+        decode_metadata_builder=get_current_gr_platform().get_beam_decode_metadata_builder(worker),
     )
     owner.metadata = SimpleNamespace(
         suffix_cu_seqlens_q_device=torch.arange(5, device="cuda", dtype=torch.int32),

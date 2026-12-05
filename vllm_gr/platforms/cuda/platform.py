@@ -4,14 +4,17 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Any
 
 from vllm.platforms.cuda import CudaPlatform, CudaPlatformBase
 
 from .. import cuda_platform_plugin
-from ..interface import GRPlatform
+from ..interface import BeamDecodeMetadataBuilder, GRPlatform
 
 if TYPE_CHECKING:
+    from vllm_gr.config import GRConfig
+    from vllm_gr.v1.beam.attention_context import BeamAttentionContext
     from vllm_gr.v1.worker.prefill_graph_common import BasePrefillGraphRunner
 
 
@@ -57,6 +60,30 @@ class CudaGRPlatform(GRPlatform, CudaPlatform):
         report = check_vllm_runtime()
         report["platform"] = "cuda"
         return report
+
+    def create_beam_context(
+        self, runner: Any, gr_cfg: GRConfig, *, max_batch: int = 1
+    ) -> BeamAttentionContext:
+        from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
+
+        return create_beam_context(runner, gr_cfg, max_batch=max_batch)
+
+    def get_beam_decode_metadata_builder(self, runner: Any) -> BeamDecodeMetadataBuilder:
+        from vllm_gr.config.models import deployment_for
+        from vllm_gr.v1.attention.backends.beam_prefix_policy import (
+            configured_fa_version,
+        )
+        from vllm_gr.v1.attention.backends.cuda.metadata import build_async
+
+        config = getattr(runner, "vllm_config", None)
+        settings = deployment_for(config)
+        return partial(
+            build_async,
+            prefix_policy=settings.prefix_policy,
+            prefix_min_chain_us=settings.prefix_min_chain_us,
+            explicit_fa_version=configured_fa_version(config),
+            prefix_calibrations=getattr(runner, "_gr_prefix_calibrations", None),
+        )
 
     def get_prefill_graph_runner_class(self) -> type[BasePrefillGraphRunner]:
         from vllm_gr.v1.worker.cuda.v1.gpu_prefill_graph_runner import (

@@ -16,9 +16,9 @@ from tests.helpers.gr_config import engine_args_from_file, test_platform
 from vllm_gr.config import GRConfig, gr_config_from_mapping, gr_config_to_mapping
 from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
 from vllm_gr.v1.attention.backends.beam_attn_gpu import (
-    GPUBeamAttentionBatch,
     validate_short_suffix_attention,
 )
+from vllm_gr.v1.attention.backends.beam_attn_metadata_async import GPUBeamAttentionBatch
 from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
 from vllm_gr.v1.attention.backends.cuda.context import (
     CudaBeamAttentionContext as BeamAttentionContext,

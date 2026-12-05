@@ -4,15 +4,37 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
 from vllm.platforms.interface import Platform
 
 if TYPE_CHECKING:
+    import torch
     from vllm.config import VllmConfig
 
+    from vllm_gr.config import GRConfig
     from vllm_gr.platforms.admission import BeamLimits
+    from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
+    from vllm_gr.v1.beam.attention_context import BeamAttentionContext
     from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest
+
+
+class BeamDecodeMetadataBuilder(Protocol):
+    """Bind the runner's Decode inputs to its Beam attention metadata."""
+
+    def __call__(
+        self,
+        *,
+        layout: dict[str, list[int]],
+        views: dict[str, torch.Tensor],
+        session: Any,
+        mask: torch.Tensor,
+        slots: torch.Tensor,
+        block_size: int,
+        max_model_len: int,
+        num_heads: int,
+        num_kv_heads: int,
+    ) -> BeamAttentionMetadata: ...
 
 
 def _building_gr_attention_engine() -> bool:
@@ -114,6 +136,16 @@ class GRPlatform(Platform):
         return super().get_attn_backend_cls(
             selected_backend, attn_selector_config=attn_selector_config, num_heads=num_heads
         )
+
+    def create_beam_context(
+        self, runner: Any, gr_cfg: GRConfig, *, max_batch: int = 1
+    ) -> BeamAttentionContext:
+        """Construct the runner-owned Beam KV and decision buffers."""
+        raise NotImplementedError(f"{self.backend_id} has no Beam context")
+
+    def get_beam_decode_metadata_builder(self, runner: Any) -> BeamDecodeMetadataBuilder:
+        """Select the metadata builder for the persistent Decode path."""
+        raise NotImplementedError(f"{self.backend_id} has no Beam decode metadata builder")
 
     def create_constraint_backend(self, table, *, device, dtype, max_rows, max_top_k):
         """Build a worker-owned canonical constraint operator from a validated table."""
