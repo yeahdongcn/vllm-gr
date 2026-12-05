@@ -40,6 +40,21 @@ The response should contain two ranked choices with `finish_reason=length`.
 The pinned smoke returned `<s_a_5719><s_b_324>` followed by
 `<s_a_4695><s_b_5383>` inside SID boundary markers.
 
+Run the checked-in HTTP smoke with the pinned model snapshot.
+
+```bash
+bash examples/online_serving/beam_search/musa_smoke.sh full-vocabulary
+bash examples/online_serving/beam_search/musa_smoke.sh catalog
+bash examples/online_serving/beam_search/musa_smoke.sh full-vocabulary --atomic-batch
+bash examples/online_serving/beam_search/musa_smoke.sh catalog --atomic-batch
+```
+
+The smoke requires the MUSA GR backend and a visible MUSA device. Both
+modes check ranked SIDs and finish reasons. Catalog mode also runs two
+concurrent requests. The optional atomic check sends two different prompts
+in a single request, checks both input orders against individual responses,
+and verifies atomic dispatch. Atomic batches use a shared generation budget.
+
 | Feature | S5000 validation |
 | --- | --- |
 | Offline full-vocabulary Beam | Width 2, two scored SID tokens, CPU FP32 reference ordering |
