@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -18,6 +19,7 @@ from vllm.forward_context import (
     is_forward_context_available,
 )
 
+from vllm_gr.v1.worker.cuda.tp_graph import tp_graph_preflight, use_musa_tp_graph_agreement
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 
 
@@ -144,13 +146,7 @@ class BeamDecodeGraph:
         self.capture_inputs = self.capture_attention = None
         self.worker._beam_graph_keys = set()
 
-    # Torch is external to the checked GR boundary.
-    @torch.inference_mode()  # type: ignore[misc]
-    def capture(self, forward: Callable[[bool], Any], *, persistent_install: bool) -> None:
-        """Run the caller's input adapter twice eager, then capture Forward."""
-        if self.ready:
-            self._check_context()
-            return
+    def _prepare_capture(self, stack: ExitStack, persistent_install: bool) -> tuple[Any, Any]:
         # Keep Beam captures separate from vLLM's shared pool. A pool whose
         # last graph was destroyed can remain in the allocator while captured
         # outputs are still alive; attempting to reuse it then fails. Reuse
@@ -167,37 +163,54 @@ class BeamDecodeGraph:
         # (beam_search stage path) replays explicitly through
         # ``BeamDecodeGraph.replay()`` and never routes via ``worker.model``,
         # so the wrapper is scoped to the capture window there.
-        if persistent_install:
-            self.install()
+        self.install()
+        if not persistent_install:
+            stack.callback(self.uninstall)
         self.context = self.worker._beam_context
         stream = torch.cuda.current_stream(self.worker.device)
         side = torch.cuda.Stream(device=self.worker.device)
         side.wait_stream(stream)
-        set_cudagraph_capturing_enabled(True)
-        self.capturing = True
+        stack.enter_context(torch.cuda.stream(side))
+        return stream, side
+
+    # Torch is external to the checked GR boundary.
+    @torch.inference_mode()  # type: ignore[misc]
+    def capture(self, forward: Callable[[bool], Any], *, persistent_install: bool) -> None:
+        """Run the caller's input adapter twice eager, then capture Forward."""
+        coordinated = use_musa_tp_graph_agreement(self.worker, persistent_install)
+        plan = (self.signature,)
+        ready = self.ready
+        with tp_graph_preflight(coordinated, "Decode capture eligibility", (*plan, ready)):
+            if ready:
+                self._check_context()
+        if ready:
+            return
         try:
-            with torch.cuda.stream(side):
-                if not persistent_install:
-                    self.install()
+            with ExitStack() as stack:
+                with tp_graph_preflight(coordinated, "Decode capture preparation", plan):
+                    stream, side = self._prepare_capture(stack, persistent_install)
+                    set_cudagraph_capturing_enabled(True)
+                    self.capturing = True
+                with tp_graph_preflight(coordinated, "Decode first warmup", plan):
+                    forward(False)
+                with tp_graph_preflight(coordinated, "Decode second warmup", plan):
+                    forward(False)
                 try:
-                    forward(False)
-                    forward(False)
-                    try:
-                        forward(True)
-                    except RuntimeError as error:
-                        # Only the capture call can request V2's optional
-                        # fallback. Warmup, synchronization and restoration
-                        # failures must propagate, regardless of their text.
-                        if not persistent_install and is_recoverable_capture_error(error):
-                            raise BeamDecodeCaptureUnsupported(str(error)) from error
-                        raise
-                finally:
-                    if not persistent_install:
-                        self.uninstall()
-            stream.wait_stream(side)
-            stream.synchronize()
-            if not self.ready:
-                raise RuntimeError("Beam Forward did not register its startup CUDA graph")
+                    with tp_graph_preflight(coordinated, "Decode capture forward", plan):
+                        if coordinated:
+                            self._capture_tp_forward(forward, plan)
+                        else:
+                            forward(True)
+                except RuntimeError as error:
+                    # V2 only permits fallback for errors raised by capture.
+                    if not persistent_install and is_recoverable_capture_error(error):
+                        raise BeamDecodeCaptureUnsupported(str(error)) from error
+                    raise
+            with tp_graph_preflight(coordinated, "Decode capture publication", plan):
+                stream.wait_stream(side)
+                stream.synchronize()
+                if not self.ready:
+                    raise RuntimeError("Beam Forward did not register its startup CUDA graph")
             self._bindings[self.signature] = (
                 self.context,
                 self.capture_inputs,
@@ -218,6 +231,33 @@ class BeamDecodeGraph:
         finally:
             self.capturing = False
             set_cudagraph_capturing_enabled(False)
+
+    def _capture_tp_forward(self, forward: Callable[[bool], Any], plan: tuple[object, ...]) -> None:
+        # The upstream wrapper opens the device graph context before invoking
+        # runnable. Rendezvous there, so errors entering that context reach
+        # the peer before it can start the captured model's MCCL operations.
+        runnable = self.wrapper.runnable
+        entered = False
+
+        def run_model(*args: Any, **kwargs: Any) -> Any:
+            nonlocal entered
+            entered = True
+            with tp_graph_preflight(True, "Decode capture context entry", plan):
+                pass
+            return runnable(*args, **kwargs)
+
+        self.wrapper.runnable = run_model
+        try:
+            forward(True)
+            if not entered:
+                raise RuntimeError("Beam Decode bypassed the capture model")
+        except Exception as exc:
+            if not entered:
+                with tp_graph_preflight(True, "Decode capture context entry", plan):
+                    raise exc
+            raise
+        finally:
+            self.wrapper.runnable = runnable
 
     def prepare_replay(self) -> None:
         binding = self._bindings.get(self.signature)

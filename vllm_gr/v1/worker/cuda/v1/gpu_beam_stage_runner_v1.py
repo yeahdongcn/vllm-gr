@@ -17,7 +17,12 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
     should_replay_decode_graph,
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
-from vllm_gr.v1.worker.cuda.tp_graph import agree_tp_graph, use_musa_tp_graph_agreement
+from vllm_gr.v1.worker.cuda.tp_graph import (
+    agree_tp_graph,
+    tp_graph_preflight,
+    use_musa_tp_graph_agreement,
+)
+from vllm_gr.v1.worker.prefill_graph_common import is_prefill_graph_enabled
 
 
 class CudaStageHooksV1(CudaStageHooks):
@@ -61,10 +66,37 @@ class CudaStageHooksV1(CudaStageHooks):
     ) -> torch.Tensor:
         """Run the native prefill execution and extract its logits."""
         worker = self.worker
-        out = original(worker, scheduler_output, *args, **kwargs)
+        if use_musa_tp_graph_agreement(worker, True) and is_prefill_graph_enabled(worker):
+            out = self._prefill_with_agreement(original, scheduler_output, *args, **kwargs)
+        else:
+            out = original(worker, scheduler_output, *args, **kwargs)
         if out is not None or worker.execute_model_state is None:
             raise RuntimeError("native GR Prefill must return logits through execute_model_state")
         return worker.execute_model_state.logits
+
+    def _prefill_with_agreement(
+        self, original: Callable[..., Any], scheduler_output: Any, *args: Any, **kwargs: Any
+    ) -> Any:
+        worker = self.worker
+        voted = False
+
+        def agree(plan: tuple[object, ...] | None, *, error: Exception | None = None) -> bool:
+            nonlocal voted
+            voted = True
+            return bool(agree_tp_graph("Prefill", plan, error=error))
+
+        worker._gr_prefill_vote = agree
+        try:
+            out = original(worker, scheduler_output, *args, **kwargs)
+            if not voted:
+                raise RuntimeError("GR TP2 Prefill did not reach model execution")
+            return out
+        except Exception as exc:
+            if not voted:
+                agree(None, error=exc)
+            raise
+        finally:
+            del worker._gr_prefill_vote
 
     def finish_native_output(self) -> None:
         """Drop native results after GR has submitted its output work."""
@@ -191,16 +223,9 @@ class CudaStageHooksV1(CudaStageHooks):
             return owner._forward()
         assert graph is not None and plan is not None
         if capture:
-            error = None
-            try:
-                graph.capture(
-                    owner._forward_hidden, persistent_install=self.persistent_graph_install
-                )
+            graph.capture(owner._forward_hidden, persistent_install=self.persistent_graph_install)
+            with tp_graph_preflight(True, "Decode post-capture replay", plan):
                 graph.prepare_replay()
-            except Exception as exc:
-                error = exc
-            if not agree_tp_graph("Decode capture", plan if error is None else None, error=error):
-                return owner._forward()
         owner.graph = graph
         return _hidden_logits(owner, graph.replay())
 

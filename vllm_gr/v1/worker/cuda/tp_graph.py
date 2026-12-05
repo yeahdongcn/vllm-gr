@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import torch.distributed as dist
@@ -44,3 +46,19 @@ def agree_tp_graph(
                 f"GR {stage} graph preflight failed on TP rank {rank}: {remote_failure}"
             )
     return plan is not None and all(vote[1] == plan for vote in votes)
+
+
+@contextmanager
+def tp_graph_preflight(enabled: bool, stage: str, plan: tuple[object, ...]) -> Iterator[None]:
+    """Coordinate a local-only phase before the next device collective."""
+    if not enabled:
+        yield
+        return
+
+    try:
+        yield
+    except Exception as error:
+        agree_tp_graph(stage, None, error=error)
+        raise
+    if not agree_tp_graph(stage, plan):
+        raise RuntimeError(f"GR {stage} graph plans differ across TP ranks")

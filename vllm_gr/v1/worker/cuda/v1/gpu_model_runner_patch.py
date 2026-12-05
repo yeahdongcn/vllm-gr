@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import replace
 from functools import wraps
 
@@ -22,7 +23,11 @@ from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
     BeamExecutionContractError,
 )
-from vllm_gr.v1.worker.cuda.tp_graph import agree_tp_graph, use_musa_tp_graph_agreement
+from vllm_gr.v1.worker.cuda.tp_graph import (
+    agree_tp_graph,
+    tp_graph_preflight,
+    use_musa_tp_graph_agreement,
+)
 from vllm_gr.v1.worker.cuda.v1.gpu_prefill_inputs import try_prepare_gr_prefill_inputs
 from vllm_gr.v1.worker.gr_context import (
     _beam_full_graph_ready,
@@ -528,10 +533,13 @@ def make_patched_model_forward_gpu(_orig_model_forward):
             return forward(self, input_ids, positions, args, kwargs, scheduler_output, gr_stages)
 
         voted = False
+        stage_vote = getattr(self, "_gr_prefill_vote", None)
 
         def agree(plan, *, error=None):
             nonlocal voted
             voted = True
+            if stage_vote is not None:
+                return stage_vote(plan, error=error)
             return agree_tp_graph("Prefill", plan, error=error)
 
         try:
@@ -711,27 +719,47 @@ def capture_prefill_graphs(runner) -> None:
     only when the prefill graph env gate is enabled. Only explicitly
     recoverable capture failures fall back to eager prefill.
     """
-    if not is_prefill_graph_enabled(runner):
+    coordinate_tp = use_musa_tp_graph_agreement(runner, True)
+    capture = False
+    error = None
+    try:
+        capture = is_prefill_graph_enabled(runner) and not getattr(
+            runner, "_prefill_graphs_captured", False
+        )
+    except Exception as exc:
+        if not coordinate_tp:
+            raise
+        error = exc
+    if coordinate_tp and not agree_tp_graph("Prefill startup eligibility", (capture,), error=error):
+        raise RuntimeError("GR Prefill startup eligibility differs across TP ranks")
+    if not capture:
         return
-    if getattr(runner, "_prefill_graphs_captured", False):
-        return
+
     try:
         # CUDA graph capture requires a non-default stream; capture_model()
         # already returned, so its capture stream context is gone. Mirror the
         # beam decode-graph capture: a side stream, ordered against the
         # default stream before and after.
-        side = torch.cuda.Stream()
-        side.wait_stream(torch.accelerator.current_stream())
-        with torch.cuda.stream(side):
-            p_runner = get_prefill_graph_runner(runner)
+        with ExitStack() as contexts:
+            with tp_graph_preflight(coordinate_tp, "Prefill startup runner", ()):
+                side = torch.cuda.Stream()
+                side.wait_stream(torch.accelerator.current_stream())
+                contexts.enter_context(torch.cuda.stream(side))
+                p_runner = get_prefill_graph_runner(runner)
             p_runner.capture_graphs(runner)
-        torch.accelerator.current_stream().wait_stream(side)
-        torch.accelerator.synchronize()
+            with tp_graph_preflight(coordinate_tp, "Prefill startup completion", ()):
+                contexts.close()
+                torch.accelerator.current_stream().wait_stream(side)
+                torch.accelerator.synchronize()
         runner._prefill_graphs_captured = True
     except Exception as error:
         from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
 
-        if not isinstance(error, RuntimeError) or not is_recoverable_capture_error(error):
+        if (
+            coordinate_tp
+            or not isinstance(error, RuntimeError)
+            or not is_recoverable_capture_error(error)
+        ):
             raise
         torch.accelerator.synchronize()
         logger.exception(

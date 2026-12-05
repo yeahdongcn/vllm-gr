@@ -1143,6 +1143,156 @@ def test_prefill_runner_init_propagates_allocation_failure(
         BeamPrefillGraphRunner(MockModelRunner(), buckets=[512])
 
 
+@pytest.mark.parametrize("rank", [0, 1])  # type: ignore[misc]
+def test_tp2_prefill_runner_allocation_failure_reaches_both_ranks(
+    monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm_gr.v1.worker.cuda import tp_graph
+    from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as patch
+
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setattr(tp_graph, "get_tp_group", lambda: group)
+
+    def gather(received: list[Any], local: Any, **kwargs: Any) -> None:
+        assert kwargs["group"] is group.cpu_group
+        stage, plan, error = local
+        if stage == "Prefill startup runner":
+            failure = "ValueError: local allocation failed"
+            assert error == (failure if rank == 1 else None)
+            received[:] = [(stage, (), None), (stage, (), failure)]
+        else:
+            received[:] = [(stage, plan, error)] * 2
+
+    monkeypatch.setattr(tp_graph.dist, "all_gather_object", gather)
+    stream = Mock()
+    monkeypatch.setattr(patch.torch.cuda, "Stream", lambda: stream)
+    monkeypatch.setattr(patch.torch.cuda, "stream", lambda _side: nullcontext())
+    monkeypatch.setattr(patch.torch.accelerator, "current_stream", lambda: stream)
+    runner = MockModelRunner(prefill_graph_enabled=True)
+    runner.vllm_config.device_config = SimpleNamespace(device_type="musa")
+    runner.vllm_config.parallel_config = SimpleNamespace(tensor_parallel_size=2)
+    graph_runner = Mock()
+
+    def get_runner(_runner: Any) -> Any:
+        if rank == 1:
+            raise ValueError("local allocation failed")
+        return graph_runner
+
+    monkeypatch.setattr(patch, "get_prefill_graph_runner", get_runner)
+    with pytest.raises(RuntimeError, match="TP rank 1: ValueError: local allocation failed"):
+        patch.capture_prefill_graphs(runner)
+    graph_runner.capture_graphs.assert_not_called()
+    assert not getattr(runner, "_prefill_graphs_captured", False)
+
+
+@pytest.mark.parametrize("failure_rank", [0, 1])  # type: ignore[misc]
+def test_tp2_prefill_shape_preparation_failure_prevents_model_forward(
+    monkeypatch: pytest.MonkeyPatch, failure_rank: int
+) -> None:
+    from unittest.mock import Mock
+
+    from vllm.distributed.device_communicators import pynccl_allocator
+
+    from vllm_gr import platforms
+    from vllm_gr.v1.worker.cuda import tp_graph
+    from vllm_gr.v1.worker.cuda.v1 import gpu_prefill_graph_runner as prefill
+
+    runner = MockModelRunner(prefill_graph_enabled=True, beam_batch_sizes=(1, 2))
+    runner.vllm_config.device_config = SimpleNamespace(device_type="musa")
+    runner.vllm_config.parallel_config = SimpleNamespace(tensor_parallel_size=2)
+    model = Mock()
+    metadata = Mock(return_value=({}, None))
+    setattr(runner, "model", model)
+    setattr(runner, "_build_attention_metadata", metadata)
+    if failure_rank == 0:
+        metadata.side_effect = ValueError("invalid attention metadata")
+    graph_runner = prefill.GPUPrefillGraphRunner(runner, buckets=[8, 16])
+    monkeypatch.setattr(prefill, "is_cuda_available", lambda: True)
+    monkeypatch.setattr(platforms, "get_vendor_platform", lambda: Mock())
+    monkeypatch.setattr(pynccl_allocator, "set_graph_pool_id", lambda _pool: None)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setattr(tp_graph, "get_tp_group", lambda: group)
+    stages: list[str] = []
+
+    def gather(received: list[Any], local: Any, **kwargs: Any) -> None:
+        assert kwargs["group"] is group.cpu_group
+        stage, plan, error = local
+        stages.append(stage)
+        received[:] = [(stage, plan, None)] * 2
+        if stage == "Prefill capture plan":
+            assert plan[0][0] == ((16, (1, 2)), (8, (1, 2)))
+        if stage == "Prefill capture inputs":
+            failure = "ValueError: invalid attention metadata"
+            assert error == (failure if failure_rank == 0 else None)
+            received[failure_rank] = (stage, plan, failure)
+
+    monkeypatch.setattr(tp_graph.dist, "all_gather_object", gather)
+    with pytest.raises(
+        RuntimeError, match=f"TP rank {failure_rank}: ValueError: invalid attention metadata"
+    ):
+        graph_runner.capture_graphs(runner)
+    model.assert_not_called()
+    assert graph_runner.captured_shapes() == []
+    assert stages[-1] == "Prefill capture inputs"
+
+
+def test_tp2_prefill_publishes_only_shapes_captured_on_both_ranks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from vllm import forward_context
+    from vllm.distributed.device_communicators import pynccl_allocator
+
+    from vllm_gr import platforms
+    from vllm_gr.v1.worker.cuda import tp_graph
+    from vllm_gr.v1.worker.cuda.v1 import gpu_prefill_graph_runner as prefill
+
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        vllm_config=engine_config(prefill_graph_enabled=True, beam_batch_sizes=(1, 2)),
+        _build_attention_metadata=Mock(return_value=({}, None)),
+        model=Mock(return_value=torch.zeros(1)),
+    )
+    runner.vllm_config.device_config = SimpleNamespace(device_type="musa")
+    runner.vllm_config.parallel_config = SimpleNamespace(tensor_parallel_size=2)
+    graph_runner = prefill.GPUPrefillGraphRunner(runner, buckets=[16])
+    monkeypatch.setattr(prefill, "is_cuda_available", lambda: True)
+    monkeypatch.setattr(platforms, "get_vendor_platform", Mock())
+    monkeypatch.setattr(pynccl_allocator, "set_graph_pool_id", lambda _pool: None)
+    monkeypatch.setattr(forward_context, "set_forward_context", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *a, **kw: nullcontext())
+
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setattr(tp_graph, "get_tp_group", lambda: group)
+    verdicts: list[tuple[int, int] | None] = []
+
+    def gather(received: list[Any], local: Any, **kwargs: Any) -> None:
+        assert kwargs["group"] is group.cpu_group
+        stage, plan, error = local
+        received[:] = [local] * 2
+        assert error is None
+        if stage == "Prefill capture completion":
+            verdicts.append(plan)
+            if plan == (16, 1):
+                received[1] = (stage, None, None)
+
+    monkeypatch.setattr(tp_graph.dist, "all_gather_object", gather)
+    graph_runner.capture_graphs(runner)
+    assert verdicts == [(16, 1), (16, 2)]
+    assert graph_runner.captured_shapes() == [[2, 16]]
+    assert runner.model.call_count == 6
+
+
 def test_fatal_prefill_capture_error_reaches_worker_startup(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

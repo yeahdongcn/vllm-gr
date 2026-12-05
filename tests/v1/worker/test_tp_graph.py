@@ -8,7 +8,8 @@ from unittest.mock import Mock
 import pytest
 
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR, GRStageKind
-from vllm_gr.v1.worker.cuda import tp_graph
+from vllm_gr.v1.worker.cuda import gpu_beam_stage_runner, tp_graph
+from vllm_gr.v1.worker.cuda.beam_decode_graph import BeamDecodeGraph
 from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as patch
 from vllm_gr.v1.worker.cuda.v1.gpu_beam_stage_runner_v1 import CudaStageHooksV1
 
@@ -99,3 +100,70 @@ def test_prefill_missing_local_runner_votes_before_fallback(monkeypatch):
         is eager.return_value
     )
     eager.assert_called_once()
+
+
+@pytest.mark.parametrize("local_fails", [False, True])
+def test_decode_graph_entry_failure_stops_both_ranks_before_model(monkeypatch, local_fails):
+    plan = (1, 2, 2, 0)
+    phase = "Decode capture context entry"
+    set_votes(monkeypatch, [(phase, plan, None), (phase, None, "RuntimeError: graph entry failed")])
+    model = Mock()
+    graph = object.__new__(BeamDecodeGraph)
+    graph.wrapper = SimpleNamespace(runnable=model)
+
+    def forward(_):
+        if local_fails:
+            raise RuntimeError("graph entry failed")
+        graph.wrapper.runnable()
+
+    with pytest.raises(
+        RuntimeError, match="graph preflight failed on TP rank 1: RuntimeError: graph entry failed"
+    ):
+        graph._capture_tp_forward(forward, plan)
+    model.assert_not_called()
+    assert graph.wrapper.runnable is model
+
+
+@pytest.mark.parametrize("fails_locally", [False, True])
+def test_adapter_failure_stops_both_ranks_before_admitting_work(monkeypatch, fails_locally):
+    phase = "Beam request adapter"
+    set_votes(monkeypatch, [(phase, (), None), (phase, None, "RuntimeError: adapter unavailable")])
+    owner = Mock()
+    get_stage_runner = Mock(return_value=owner)
+    if fails_locally:
+        get_stage_runner.side_effect = RuntimeError("adapter unavailable")
+    monkeypatch.setattr(gpu_beam_stage_runner, "_coordinate_tp_stage_graphs", lambda _: True)
+    monkeypatch.setattr(gpu_beam_stage_runner, "get_stage_runner", get_stage_runner)
+
+    with pytest.raises(
+        RuntimeError, match="preflight failed on TP rank 1: RuntimeError: adapter unavailable"
+    ):
+        gpu_beam_stage_runner.execute_cuda_stage(
+            object(), object(), Mock(), hooks_type=CudaStageHooksV1
+        )
+    owner.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("fails_locally", [False, True])
+def test_native_prefill_preparation_error_reaches_peer_before_forward(monkeypatch, fails_locally):
+    worker = SimpleNamespace()
+    hook = object.__new__(CudaStageHooksV1)
+    hook.worker = worker
+    plan = (16, 1, (4,))
+    set_votes(
+        monkeypatch, [("Prefill", plan, None), ("Prefill", None, "ValueError: native inputs")]
+    )
+    model = Mock()
+
+    def execute_native(self, _):
+        if fails_locally:
+            raise ValueError("native inputs")
+        if self._gr_prefill_vote(plan):
+            model()
+
+    with pytest.raises(
+        RuntimeError, match="Prefill graph preflight failed on TP rank 1: ValueError: native inputs"
+    ):
+        hook._prefill_with_agreement(execute_native, object())
+    model.assert_not_called()
+    assert not hasattr(worker, "_gr_prefill_vote")

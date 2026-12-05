@@ -73,6 +73,7 @@ from vllm_gr.v1.beam.dispatch import (
 )
 from vllm_gr.v1.beam.execution_batch import BeamBatchExecutionView
 from vllm_gr.v1.beam.session import BeamSearchSession
+from vllm_gr.v1.worker.cuda.tp_graph import tp_graph_preflight, use_musa_tp_graph_agreement
 from vllm_gr.v1.worker.cuda.beam_final_output import GPUBeamFinalOutput
 from vllm_gr.v1.worker.cuda.beam_search_runner import (
     BeamBatchSearchRunner,
@@ -756,14 +757,18 @@ class GPUBeamStageRunner:
 
     def capture_forward(self) -> Any:
         """Return a captured candidate; startup publishes it after cleanup."""
-        graph = self.hooks.decode_graph(
-            len(self.bindings),
-            self.inputs.width if self.inputs is not None else self.beam.state.beam_width,
+        coordinate_tp = use_musa_tp_graph_agreement(
+            self.worker, self.hooks.persistent_graph_install
         )
-        bucket = getattr(getattr(self, "metadata", None), "prefix_length_bucket", 0)
-        if bucket:
-            assert self.inputs is not None
-            graph.select(len(self.bindings), self.inputs.width, bucket)
+        with tp_graph_preflight(coordinate_tp, "Decode startup graph selection", ()):
+            graph = self.hooks.decode_graph(
+                len(self.bindings),
+                self.inputs.width if self.inputs is not None else self.beam.state.beam_width,
+            )
+            bucket = getattr(getattr(self, "metadata", None), "prefix_length_bucket", 0)
+            if bucket:
+                assert self.inputs is not None
+                graph.select(len(self.bindings), self.inputs.width, bucket)
         graph.capture(self._forward_hidden, persistent_install=self.hooks.persistent_graph_install)
         return graph
 
@@ -862,36 +867,40 @@ class GPUBeamStageRunner:
     def execute(
         self, scheduler_output: Any, original: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
-        previous_kind = self.previous.kind if self.previous is not None else None
-        execution = self.admit(scheduler_output)
-        self._unit_temperature = all(
-            entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
-        )
         worker = self.worker
-        worker._current_scheduler_output = scheduler_output
-        worker._current_beam_data = {}
-        worker._current_beam_info = None
+        coordinate_tp = _coordinate_tp_stage_graphs(worker)
+        with tp_graph_preflight(coordinate_tp, "Beam request admission", ()):
+            previous_kind = self.previous.kind if self.previous is not None else None
+            execution = self.admit(scheduler_output)
+            self._unit_temperature = all(
+                entry.metadata.beam_params.temperature in (0, 1) for entry in execution.entries
+            )
+            worker._current_scheduler_output = scheduler_output
+            worker._current_beam_data = {}
+            worker._current_beam_info = None
         for entry in execution.entries:
             m = entry.metadata
             if m.kind is GRStageKind.PREFILL:
-                self.temperatures.fill_(m.beam_params.temperature)
-                self.prefixes.fill_(-1)
-                self.hidden = None
+                with tp_graph_preflight(coordinate_tp, "Prefill request inputs", (m.stage_index,)):
+                    self.temperatures.fill_(m.beam_params.temperature)
+                    self.prefixes.fill_(-1)
+                    self.hidden = None
                 self.logits = self.hooks.prefill_logits(original, scheduler_output, *args, **kwargs)
             else:
-                # Pure CPU work can run before the native Prefill staging fence.
-                assert self.pending is not None
-                self.prepared = self.prepare_cpu(m, self.pending[1])
-                if previous_kind is GRStageKind.PREFILL:
-                    # Native Prefill may asynchronously read reused CPU input
-                    # buffers that the native state update mutates.  The
-                    # runner-specific fence orders those Host writes.
-                    self.hooks.prefill_stage_fence()
-                # Decode does not upload these native input buffers again, so
-                # subsequent Decode dispatches need no Host input-prep wait.
-                self.hooks.consume_native_state(scheduler_output)
-                self._bind_attention(m)
-                self.prepare_decode(entry)
+                with tp_graph_preflight(coordinate_tp, "Decode request inputs", (m.stage_index,)):
+                    # Pure CPU work can run before the native Prefill staging fence.
+                    assert self.pending is not None
+                    self.prepared = self.prepare_cpu(m, self.pending[1])
+                    if previous_kind is GRStageKind.PREFILL:
+                        # Native Prefill may asynchronously read reused CPU input
+                        # buffers that the native state update mutates.  The
+                        # runner-specific fence orders those Host writes.
+                        self.hooks.prefill_stage_fence()
+                    # Decode does not upload these native input buffers again, so
+                    # subsequent Decode dispatches need no Host input-prep wait.
+                    self.hooks.consume_native_state(scheduler_output)
+                    self._bind_attention(m)
+                    self.prepare_decode(entry)
                 self.logits = self.hooks.decode_logits(self)
         return None
 
@@ -1601,6 +1610,15 @@ def cancel_finished_stage(worker: Any, finished: Collection[str]) -> None:
         owner.cancel(owner.binding)
 
 
+def _coordinate_tp_stage_graphs(worker: Any) -> bool:
+    if not use_musa_tp_graph_agreement(worker, True) or worker.model_config.enforce_eager:
+        return False
+    from vllm_gr.v1.worker.gr_context import _get_gr_config
+    from vllm_gr.v1.worker.prefill_graph_common import is_prefill_graph_enabled
+
+    return bool(_get_gr_config(worker).beam_graph_enabled) or is_prefill_graph_enabled(worker)
+
+
 def execute_cuda_stage(
     worker: Any,
     scheduled: Any,
@@ -1609,7 +1627,8 @@ def execute_cuda_stage(
     hooks_type: CudaStageHooksType,
     **kwargs: Any,
 ) -> Any:
-    owner = get_stage_runner(worker, scheduled, hooks_type=hooks_type)
+    with tp_graph_preflight(_coordinate_tp_stage_graphs(worker), "Beam request adapter", ()):
+        owner = get_stage_runner(worker, scheduled, hooks_type=hooks_type)
     try:
         return owner.execute(scheduled, original, *args, **kwargs)
     except Exception as error:
