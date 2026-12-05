@@ -63,9 +63,21 @@ and verifies atomic dispatch. Atomic batches use a shared generation budget.
 | Concurrent catalog HTTP | Two concurrent clients with a single-request Beam bucket |
 | Atomic Beam HTTP | Two prompts in one batch, in both input orders, for full-vocabulary and catalog modes |
 | Decode graph and combined prefill/decode graphs | Validated offline on one S5000 with full-vocabulary Beam, width 8 and execution buckets 1 and 2 |
-| ModelRunner V2 and multi-GPU | Pending |
+| ModelRunner V2 | OneRec-1.7B on one S5000 with eager and graph execution for full-vocabulary Beam, and combined Prefill/Decode graphs for catalog Beam |
+| Multi-GPU | Pending |
 
 See [MUSA feature compatibility](feature_compatibility.md#moore-threads-musa) for
 execution limits and validated serving modes.
 
 For table format and catalog preparation, see the [OneRec model guide](../models/onerec.md).
+
+## ModelRunner V2
+
+On one S5000, set `VLLM_USE_V2_MODEL_RUNNER=1` before starting the
+OneRec server. Keep async scheduling and CUSTOM attention enabled.
+The eager command above also applies to full-vocabulary Beam on V2.
+To use GR graphs, omit `--enforce-eager` and set
+`--gr.beam_graph_enabled true`. For combined Prefill and Decode graphs,
+also set `--gr.prefill_graph_enabled true` and supply token buckets and a KV
+bound for the workload. The OneRec smoke uses
+`--gr.prefill_token_buckets '[16,32]' --gr.prefill_kv_bound 128`.
