@@ -41,18 +41,36 @@ if not hasattr(torch, "musa") or not torch.musa.is_available():
 platform.check_environment()
 PYTHON
 
-workdir=$(mktemp -d)
+if [[ -n ${ONEREC_SMOKE_ARTIFACTS:-} ]]; then
+    workdir=$ONEREC_SMOKE_ARTIFACTS
+    mkdir -- "$workdir"
+else
+    workdir=$(mktemp -d)
+fi
 server=
 cleanup() {
-    local status=$?
+    local status=$? i
+    trap - EXIT
     if [[ -n "$server" ]]; then
         kill "$server" 2>/dev/null || true
+        for ((i = 0; i < 15; i++)); do
+            if ! kill -0 "$server" 2>/dev/null; then break; fi
+            sleep 1
+        done
+        if kill -0 "$server" 2>/dev/null; then
+            echo "OneRec server did not exit after SIGTERM" >&2
+            kill -KILL "$server" 2>/dev/null || true
+            if ((status == 0)); then status=1; fi
+        fi
         wait "$server" 2>/dev/null || true
     fi
     if ((status != 0)) && [[ -f "$workdir/server.log" ]]; then
         tail -80 "$workdir/server.log"
     fi
-    rm -r -- "$workdir"
+    if [[ -z ${ONEREC_SMOKE_ARTIFACTS:-} ]]; then
+        rm -r -- "$workdir"
+    fi
+    exit "$status"
 }
 trap cleanup EXIT
 url="http://127.0.0.1:$port"
@@ -88,6 +106,11 @@ artifact_digest, tokenizer_digest = build_single_trie_artifact(model, catalog, a
     "digests": {"artifact": artifact_digest, "tokenizer": tokenizer_digest},
 }))
 PYTHON
+    if [[ -n ${ONEREC_SMOKE_ARTIFACTS:-} ]]; then
+        # The catalog writer uses a private temporary file. Make the fixed
+        # smoke fixture readable to the host-side artifact uploader.
+        chmod 0644 -- "$workdir/constraint-table"
+    fi
     table=$(cat "$workdir/constraint-config.json")
     beam_args=(--gr.beam_width '[2,2,2]' --gr.candidate_width '[2,2,2]'
         --gr.max_decode_steps 3 --gr.constraint_mode table --gr.constraint_table "$table")
@@ -102,10 +125,10 @@ python -c 'import torchada; from vllm_gr.entrypoints.cli.main import dispatch_ma
 server=$!
 for ((i=0;i<120;i++)); do
     kill -0 "$server"
-    if curl -fsS "$url/health" >/dev/null 2>&1; then break; fi
+    if curl --max-time 2 -fsS "$url/health" >/dev/null 2>&1; then break; fi
     sleep 2
 done
-curl -fsS "$url/health"
+curl --max-time 2 -fsS "$url/health"
 first_prompt='[67644,458,1509,13]'
 max_tokens=4
 request() {

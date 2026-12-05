@@ -55,6 +55,19 @@ concurrent requests. The optional atomic check sends two different prompts
 in a single request, checks both input orders against individual responses,
 and verifies atomic dispatch. Atomic batches use a shared generation budget.
 
+On a CI worker, provide the MUSA wheel for the revision under test and set
+`ONEREC_MODEL` to the pinned local snapshot. Use an unused artifact directory
+whose parent already exists.
+
+```bash
+bash tools/ci/run_musa_smoke.sh /path/to/vllm_gr_musa.whl /path/to/artifacts/onerec-musa
+```
+
+The CI entry point reinstalls the supplied wheel without changing its
+dependencies. It runs both atomic modes from outside the checkout and exits
+with the first failing mode's status. The artifact directory holds the wheel
+checksum, package and device information, server logs, and HTTP responses.
+
 | Feature | S5000 validation |
 | --- | --- |
 | Offline full-vocabulary Beam | Width 2, two scored SID tokens, CPU FP32 reference ordering |
