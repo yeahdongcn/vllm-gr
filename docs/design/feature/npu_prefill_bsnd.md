@@ -42,6 +42,7 @@ buffers is replaced, replay raises a `RuntimeError` with `recapture is required`
 | All prompts fully scheduled, zero computed tokens, batch shape matches a ready BSND capture | Replay BSND and compact the real outputs. |
 | A prefix-cache hit introduces history, no shape fits, or the batch carries `intermediate_tensors`, `inputs_embeds` or extra model kwargs | Skip BSND and try the TND graph or native Prefill. |
 | A required per-call tensor is missing, its dimensions are incompatible, or token counts do not fit the capture | Fall through to TND. |
+| A TND replay has an incompatible block-table shape, or a padded KV length exceeds the captured workspace limit or any layer's page capacity | Decline before task updates and use native Prefill. |
 | The captured-buffer identity check fails, or the capture itself fails on an eligible backend | Propagate the error. |
 
 Every attention group must use the Beam/CUSTOM metadata builder for Beam
@@ -51,11 +52,9 @@ workspace and log-sum-exp buffers are cached per BSND shape in the capture
 metadata (`bsnd_resources`), so their addresses are baked into the graph and
 reused on every replay.
 
-!!! note "Enabling BSND raises the bar for TND"
-
-    When a BSND spec is configured, a TND capture failure is also fatal: BSND
-    graphs are captured first, and the TND capture loop re-raises while a BSND
-    spec is active.
+**TND capture with BSND enabled.** A TND capture failure is fatal when a
+BSND spec is configured. The runner captures BSND first, and the TND capture
+loop re-raises while that spec is active.
 
 ## Configuration
 
@@ -79,10 +78,10 @@ to the first keeps the total at 512 while requiring a 1024-slot capture.
 
 ## Validation
 
-The [BSND tests](../../../tests/v1/worker/test_npu_prefill_bsnd.py) cover shape
+The [BSND tests](../../../tests/v1/worker/test_prefill_bsnd_npu.py) cover shape
 selection, row order, compaction, fallback, buffer identity and the decline
 path; padding writes are checked indirectly through the compaction destination
-and the slot buffer. Run `python tools/pre_commit/mypy.py 3.12 tests/v1/worker/test_npu_prefill_bsnd.py`
+and the slot buffer. Run `python tools/pre_commit/mypy.py 3.12 tests/v1/worker/test_prefill_bsnd_npu.py`
 for the host regression file.
 
 ## Source map
@@ -90,6 +89,6 @@ for the host regression file.
 | File | Responsibility |
 | --- | --- |
 | [Ascend Prefill graph runner](../../../vllm_gr/v1/worker/npu/npu_prefill_graph_runner.py) | Parses shapes, captures buffers and compacts replay output. |
-| [NPU ModelRunner patch](../../../vllm_gr/v1/worker/npu/npu_model_runner_patch.py) | Selects BSND at dispatch and falls back to TND or native Prefill. |
+| [NPU ModelRunner dispatch helpers](../../../vllm_gr/v1/worker/npu/npu_model_runner_patch.py) | Select BSND at dispatch and fall back to TND or native Prefill. |
 | [Packaged configuration](../../../vllm_gr/config/default_config.yaml) | Defines Prefill buckets and BSND settings. |
 | [Ascend Decode execution](npu_decode_execution.md) | Describes how beams consume the prompt pages after Prefill. |

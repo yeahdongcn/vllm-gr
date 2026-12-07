@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from collections.abc import Mapping
+from dataclasses import fields, replace
 from typing import cast
 
 import regex as re
@@ -21,6 +22,7 @@ from vllm_gr.config.models import (
     GRAttentionBackend,
     GRConfig,
     NPUDecodeExecution,
+    UserKVConfig,
     absolute_config_path,
 )
 from vllm_gr.config.schema import config_default, config_fields
@@ -41,6 +43,16 @@ def validate_deployment(value: object) -> DeploymentOptions:
     if not isinstance(value, DeploymentOptions):
         raise ValueError("vllm-gr deployment must be DeploymentOptions")
     return value
+
+
+def validate_user_kv(value: object) -> UserKVConfig:
+    if isinstance(value, UserKVConfig):
+        return value
+    if not isinstance(value, Mapping) or value.keys() - {
+        item.name for item in fields(UserKVConfig) if item.init
+    }:
+        raise ValueError("gr.user_kv must be a mapping of user KV settings")
+    return UserKVConfig(**value)
 
 
 def validate_optional_max_top_k(value: object) -> int | None:
@@ -199,6 +211,12 @@ def validate_prefill_flash_attn_version(value: object) -> int | str | None:
     if type(value) is int and value in (2, 3):
         return value
     raise ValueError("beam.prefill_flash_attn_version must be null, 'auto', 2 or 3")
+
+
+def validate_enable_radix_topk(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise TypeError("gr.enable_radix_topk must be a boolean")
+    return value
 
 
 def validate_enable_short_suffix_attention(value: object) -> bool:

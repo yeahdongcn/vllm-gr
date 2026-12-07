@@ -77,7 +77,9 @@ def read_json(path: Path) -> dict[str, Any]:
     return value
 
 
-def artifact_workload_digest(root: Path, setup: dict[str, Any]) -> str:
+def artifact_workload_digest(
+    root: Path, setup: dict[str, Any], *, artifact_path: Path | None = None
+) -> str:
     """Hash the constraint-table workload while ignoring tokenizer identity.
 
     A vLLM upgrade can change the tokenizer's serialized state without changing
@@ -88,12 +90,12 @@ def artifact_workload_digest(root: Path, setup: dict[str, Any]) -> str:
     """
     from safetensors import SafetensorError, safe_open
 
-    path = root / "constraint_table.safetensors"
+    path = artifact_path if artifact_path is not None else root / "constraint_table.safetensors"
     try:
         with path.open("rb") as stream:
             actual_digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
     except FileNotFoundError as exc:
-        raise ValueError(f"missing constraint_table.safetensors in {root}") from exc
+        raise ValueError(f"missing {path.name} in {path.parent}") from exc
     expected_digest = setup.get("artifact_digest")
     if expected_digest != actual_digest:
         raise ValueError(f"artifact digest mismatch in {root}")

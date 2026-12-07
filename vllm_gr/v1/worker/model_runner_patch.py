@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Active-platform ModelRunner Beam patch dispatcher."""
+"""Shared model-owned constraint resources for GR ModelRunner subclasses."""
 
 from __future__ import annotations
 
@@ -12,51 +12,44 @@ from vllm.logger import init_logger
 
 from vllm_gr.config import ConstraintBackendKind
 from vllm_gr.config.models import runtime_constraint_table
-from vllm_gr.platforms.interface import ModelRunnerInstaller, ModelRunnerPatchHooks
-from vllm_gr.v1.worker.gr_context import (
-    _get_gr_config,
-    get_beam_graph_runtime_stats,
-)
-from vllm_gr.v1.worker.gr_gc import (
-    freeze_gc_after_graph_capture,
-    freeze_gc_after_warmup,
-)
 from vllm_gr.v1.worker.model_runner_contracts import (
     _CONSTRAINT_LOAD_PATCH_MARKER,
     _CONSTRAINT_SHUTDOWN_PATCH_MARKER,
-    _WORKER_CAPTURE_PATCH_MARKER,
-    _WORKER_DETERMINE_PATCH_MARKER,
-    is_worker_runner_patched,
 )
 
 if TYPE_CHECKING:
     from vllm_gr.constraints.cuda_backend import CUDAConstraintBackend
-    from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooksType
 
 logger = init_logger(__name__)
-
-_BEAM_GRAPH_STATS_HOOK_MARKER = "_vllm_gr_beam_graph_stats_hook_installed"
 
 
 def close_constraint_backend(runner: object) -> None:
     """Detach and idempotently close the runner-owned canonical Backend."""
 
-    from vllm_gr.v1.worker.runner_binding import close_backend_binding
+    from vllm_gr.v1.worker.runner import close_gr_attention
 
-    close_backend_binding(runner)
+    errors: list[Exception] = []
+    try:
+        close_gr_attention(runner)
+    except Exception as exc:
+        errors.append(exc)
     backend = getattr(runner, "constraint_backend", None)
-    # Detach first so no concurrent observer can discover a Backend while it is
-    # being closed, and so repeated shutdown/load calls are naturally idempotent.
     setattr(runner, "constraint_backend", None)
     projection = getattr(runner, "_gr_npu_stage_projection", None)
     if projection is not None:
         cast(Any, runner)._gr_npu_stage_projection = None
-        projection.close()
     for processor in getattr(runner, "_gr_vocab_slice_processors", ()):
         processor._gr_vocab_slice = None
     setattr(runner, "_gr_vocab_slice_processors", ())
-    if backend is not None:
-        backend.close()
+    # One failing vendor close must not keep the other resources reachable.
+    for resource in (projection, backend):
+        if resource is not None:
+            try:
+                resource.close()
+            except Exception as exc:
+                errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
 def _remove_model_bytecode_hooks(runner: object) -> None:
@@ -189,7 +182,7 @@ def make_load_model_with_constraint_backend(
                 if getattr(parallel, "tensor_parallel_size", 1) != 1:
                     # All ranks must retain the original full-logits collective path.
                     window = None
-                    cuda_backend.vocab_slice = None
+                    cuda_backend.disable_vocab_slice()
                     logger.info(
                         "vllm-gr: canonical CUDA vocabulary slicing disabled for TP>1; "
                         "using full-vocabulary projection"
@@ -270,241 +263,3 @@ def make_shutdown_with_constraint_backend(
         True,
     )
     return shutdown_with_constraint_backend
-
-
-def get_runner_hooks() -> ModelRunnerInstaller | ModelRunnerPatchHooks:
-    """Use the process-local provider, also for a fresh EngineCore child."""
-    from vllm_gr.platforms.errors import BackendNotActiveError
-    from vllm_gr.platforms.loader import activate_current_backend
-    from vllm_gr.platforms.registry import get_active_backend
-
-    try:
-        backend = get_active_backend()
-    except BackendNotActiveError:
-        backend = activate_current_backend()
-    return backend.get_model_runner_hooks()
-
-
-def discover_active_worker_runners() -> tuple[tuple[str, type], ...]:
-    return cast(tuple[tuple[str, type], ...], get_runner_hooks().discover_worker_runners())
-
-
-def is_active_worker_runner_patched(runner_class: type) -> bool:
-    hooks = get_runner_hooks()
-    if isinstance(hooks, ModelRunnerInstaller):
-        return bool(hooks.is_patched(runner_class))
-    return is_worker_runner_patched(runner_class)
-
-
-def install_worker_utility_hooks(worker_cls: type) -> None:
-    """Install named utility RPCs shared by CUDA and NPU Worker classes."""
-    from vllm_gr.v1.worker.hot_update import install_worker_hot_update_hooks
-
-    install_worker_hot_update_hooks(worker_cls)
-    if not getattr(worker_cls, _BEAM_GRAPH_STATS_HOOK_MARKER, False):
-        # Utility RPC dispatch resolves named Worker methods. Keep these
-        # importable functions instead of relying on callable serialization.
-        worker_cls.get_gr_beam_graph_runtime_stats = get_beam_graph_runtime_stats  # type: ignore[attr-defined]
-        worker_cls.gr_freeze_gc_after_warmup = freeze_gc_after_warmup  # type: ignore[attr-defined]
-        setattr(worker_cls, _BEAM_GRAPH_STATS_HOOK_MARKER, True)
-
-
-def apply_worker_patches() -> None:
-    """Install the shared async guard and the selected provider's runner hooks."""
-    from vllm_gr.v1.worker.gr_async_output import install_async_output_guard
-
-    install_async_output_guard()
-    hooks = get_runner_hooks()
-    if isinstance(hooks, ModelRunnerInstaller):
-        hooks.install()
-    else:
-        # Existing providers can continue to supply V1 wrapper factories.
-        install_v1_worker_hooks(hooks)
-
-
-def install_v1_worker_hooks(
-    platform_module: Any,
-    *,
-    cuda_hooks_type: CudaStageHooksType | None = None,
-    workspace_load_patcher: Callable[..., Any] | None = None,
-    constraint_max_batch: int = 1,
-    implementation_id: str | None = None,
-) -> None:
-    """Apply the V1 wrapper factories to the native classes supplied by a provider."""
-    from vllm_gr.v1.worker.model_runner_common import make_patched_execute_model
-
-    if workspace_load_patcher is None:
-        workspace_load_patcher = getattr(
-            platform_module, "make_load_model_with_beam_postprocess_workspace", None
-        )
-    from vllm_gr.v1.worker.runner_binding import bind_after_model_load
-    from vllm_gr.v1.worker.runner_lifecycle import install_runner_lifecycle
-
-    for runner_name, runner_class in platform_module.discover_worker_runners():
-        if is_worker_runner_patched(runner_class):
-            if implementation_id is not None:
-                install_runner_lifecycle(runner_class, implementation_id, prepare="_prepare_inputs")
-            continue
-        load_model = getattr(runner_class, "load_model", None)
-        if callable(load_model) and not getattr(load_model, _CONSTRAINT_LOAD_PATCH_MARKER, False):
-            runner_class.load_model = make_load_model_with_constraint_backend(
-                load_model, max_batch=constraint_max_batch
-            )
-
-        platform_load_patcher = getattr(platform_module, "make_patched_load_model", None)
-        if platform_load_patcher is not None and callable(
-            getattr(runner_class, "load_model", None)
-        ):
-            runner_class.load_model = platform_load_patcher(runner_class.load_model)
-
-        reload_patcher = getattr(platform_module, "make_patched_reload_weights", None)
-        reload_weights = getattr(runner_class, "reload_weights", None)
-        if reload_patcher is not None and callable(reload_weights):
-            runner_class.reload_weights = reload_patcher(reload_weights)
-
-        if workspace_load_patcher is not None and callable(
-            getattr(runner_class, "load_model", None)
-        ):
-            runner_class.load_model = workspace_load_patcher(runner_class.load_model)
-
-        shutdown = getattr(runner_class, "shutdown", None)
-        if not getattr(shutdown, _CONSTRAINT_SHUTDOWN_PATCH_MARKER, False):
-            runner_class.shutdown = make_shutdown_with_constraint_backend(
-                shutdown if callable(shutdown) else None
-            )
-
-        platform_shutdown_patcher = getattr(platform_module, "make_patched_shutdown", None)
-        if platform_shutdown_patcher is not None:
-            runner_class.shutdown = platform_shutdown_patcher(runner_class.shutdown)
-
-        runner_class.execute_model = make_patched_execute_model(
-            runner_class.execute_model, hooks_type=cuda_hooks_type
-        )
-        update_states_patch = getattr(platform_module, "make_patched_update_states", None)
-        if update_states_patch is not None:
-            runner_class._update_states = update_states_patch(runner_class._update_states)
-        runner_class._prepare_inputs = platform_module.make_patched_prepare_inputs(
-            runner_class._prepare_inputs
-        )
-        # V1 stages own their results; ordinary inference retains native bookkeeping.
-        runner_class._vllm_gr_native_bookkeeping = runner_class._bookkeeping_sync
-        # Pure-prefill graph interception: replays captured prefill graphs for
-        # prompt batches inside _model_forward (installed on both platforms;
-        # the vLLM 0.30 runner classes expose this method).
-        model_forward_patch = getattr(platform_module, "make_patched_model_forward", None)
-        if model_forward_patch is not None and hasattr(runner_class, "_model_forward"):
-            runner_class._model_forward = model_forward_patch(runner_class._model_forward)
-        # Async V1 stages own sampling after execute_model returns.
-        sample_tokens_patch = getattr(platform_module, "make_patched_sample_tokens", None)
-        if sample_tokens_patch is not None and hasattr(runner_class, "sample_tokens"):
-            runner_class.sample_tokens = sample_tokens_patch(runner_class.sample_tokens)
-
-        # After native capture_model() finishes, run the startup dummy capture
-        # of the beam-decode FULL graph (only when GRConfig enables it —
-        # beam_max_width configured and not disabled; no-op otherwise).
-        beam_capture = getattr(platform_module, "capture_beam_decode_graph", None)
-        prefill_capture = getattr(platform_module, "capture_prefill_graphs", None)
-        if (
-            (beam_capture is not None or prefill_capture is not None)
-            and hasattr(runner_class, "capture_model")
-            and not getattr(runner_class.capture_model, _WORKER_CAPTURE_PATCH_MARKER, False)
-        ):
-            _orig_capture_model = runner_class.capture_model
-
-            def make_patched_capture_model(
-                _orig: Callable[..., Any],
-                _beam_capture: Callable[..., Any] | None,
-                _prefill_capture: Callable[..., Any] | None,
-                hooks_type: CudaStageHooksType | None,
-            ) -> Callable[..., Any]:
-                @wraps(_orig)
-                def patched_capture_model(self: Any, *args: Any, **kwargs: Any) -> Any:
-                    res = _orig(self, *args, **kwargs)
-                    from vllm_gr.v1.worker.gr_startup import capture_async_forward
-
-                    if _get_gr_config(self).beam_max_width is not None:
-                        capture_async_forward(self, hooks_type=hooks_type)
-                    elif _beam_capture is not None:
-                        try:
-                            _beam_capture(self)
-                        except Exception as error:
-                            from vllm_gr.v1.worker.cudagraph_capture import (
-                                is_recoverable_capture_error,
-                            )
-
-                            if not isinstance(
-                                error, RuntimeError
-                            ) or not is_recoverable_capture_error(error):
-                                raise
-                            logger.exception(
-                                "vllm-gr: beam decode graph dummy capture failed; "
-                                "beam decode will fall back to eager"
-                            )
-                    if _prefill_capture is not None:
-                        try:
-                            _prefill_capture(self)
-                        except Exception as error:
-                            from vllm_gr.v1.worker.cudagraph_capture import (
-                                is_recoverable_capture_error,
-                            )
-
-                            if not isinstance(
-                                error, RuntimeError
-                            ) or not is_recoverable_capture_error(error):
-                                raise
-                            logger.exception(
-                                "vllm-gr: prefill graph capture failed; "
-                                "prefill will fall back to eager"
-                            )
-                    # All CUDA graphs (native + beam + prefill) are now captured
-                    # and the serving-time heap is fully built.  Freeze it so the
-                    # long-lived post-startup objects (KV caches, captured graph
-                    # state, beam sessions) are not rescanned by gen-1/gen-2 GC
-                    # during serving (measured 29-36ms collected=0 pauses).
-                    freeze_gc_after_graph_capture(self)
-                    return res
-
-                return patched_capture_model
-
-            patched = make_patched_capture_model(
-                _orig_capture_model, beam_capture, prefill_capture, cuda_hooks_type
-            )
-            setattr(patched, _WORKER_CAPTURE_PATCH_MARKER, True)
-            runner_class.capture_model = patched
-
-        # Patch _determine_batch_execution_and_padding to force FULL CUDA Graph
-        # for beam decode steps (if the platform module provides it).
-        determine_patcher = getattr(
-            platform_module, "make_patched_determine_batch_execution_and_padding", None
-        )
-        if determine_patcher is not None and hasattr(
-            runner_class, "_determine_batch_execution_and_padding"
-        ):
-            if not getattr(
-                runner_class._determine_batch_execution_and_padding,
-                _WORKER_DETERMINE_PATCH_MARKER,
-                False,
-            ):
-                runner_class._determine_batch_execution_and_padding = determine_patcher(
-                    runner_class._determine_batch_execution_and_padding
-                )
-
-        if callable(getattr(runner_class, "load_model", None)):
-            runner_class.load_model = bind_after_model_load(runner_class.load_model)
-        if implementation_id is not None:
-            install_runner_lifecycle(runner_class, implementation_id, prepare="_prepare_inputs")
-        runner_class._patched_for_beam_pos_ids = True
-        logger.info("%s hooks patched successfully.", runner_name)
-
-
-def validate_model_runner_patch() -> str | None:
-    runners = discover_active_worker_runners()
-    if not runners:
-        return "No supported active-platform ModelRunner is available"
-
-    failures = [
-        f"{runner_name} beam execution hooks are not installed"
-        for runner_name, runner_class in runners
-        if not is_active_worker_runner_patched(runner_class)
-    ]
-    return "; ".join(failures) or None

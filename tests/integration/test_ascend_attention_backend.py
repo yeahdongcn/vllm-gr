@@ -36,20 +36,29 @@ def test_native_backend_loads_after_normal_ascend_op_registration() -> None:
 
     import vllm.v1.attention.selector as selector_mod
     from vllm.config import AttentionConfig, VllmConfig, set_current_vllm_config
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
     from vllm.v1.attention.selector import AttentionSelectorConfig
     from vllm_ascend.ascend_config import clear_ascend_config, init_ascend_config
     from vllm_ascend.utils import register_ascend_customop
 
+    from vllm_gr.config import GRAttentionBackend, GRConfig
+    from vllm_gr.platforms import (
+        fence_attention_selection_cache,
+        install_gr_platform_on_worker,
+    )
     from vllm_gr.platforms.ascend.environment import check_ascend_environment
-    from vllm_gr.platforms.config import engine_config_service
-    from vllm_gr.v1.attention import selector_patch
-    from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionBackend
+    from vllm_gr.v1.attention.backends.ascend.beam_attn import (
+        AscendBeamAttentionBackend as BeamAttentionBackend,
+    )
 
     check_ascend_environment(require_npu_platform=True)
 
     config = VllmConfig(attention_config=AttentionConfig())
     config.attention_config.backend = None
-    engine_config_service().apply_native_defaults(config)
+    config.cache_config.block_size = 128
+    beam_config = VllmConfig(attention_config=AttentionConfig())
+    GRConfig(attention_backend=GRAttentionBackend.CUSTOM).write_to_vllm_config(beam_config)
+    beam_config.cache_config.block_size = 128
 
     # AscendWorker.init_device() registers Ascend ops before model/backend use.
     # This test has no real model_config, so use the registration entry point's
@@ -70,14 +79,20 @@ def test_native_backend_loads_after_normal_ascend_op_registration() -> None:
 
     saved_registry = dict(op_registry_oot)
     saved_flag = ascend_utils._ASCEND_CUSTOMOP_IS_REIGISTERED
+    import vllm.platforms as vllm_platforms
+
+    saved_platform = vllm_platforms.current_platform
     try:
         with mock.patch(
             "vllm.utils.import_utils.has_triton_kernels",
             return_value=False,
         ):
             register_ascend_customop()
-        selector_patch.apply_custom_attention_backend_patch(force=True)
-        selector_patch.clear_attention_backend_cache()
+        # Worker-style: installing the GR platform takes the process's
+        # platform slot; an engine without Beam attention keeps the native
+        # field and must still resolve the native vendor backend.
+        install_gr_platform_on_worker(config)
+        assert config.attention_config.backend is None
 
         selector_config = AttentionSelectorConfig(
             head_size=64,
@@ -90,18 +105,53 @@ def test_native_backend_loads_after_normal_ascend_op_registration() -> None:
             # step 5 initializes the Ascend config before any backend
             # selection; rc2's get_attn_backend_cls reads rl_config from it
             # during FA3 validation before falling back to the registered
-            # plugin backend. Mirror that ordering, then restore the unset
-            # state for the rest of the process.
+            # plugin backend. Mirror that ordering for every native
+            # resolution below, then restore the unset state for the rest of
+            # the process.
             init_ascend_config(config)
             try:
                 backend = selector_mod._cached_get_attn_backend(None, selector_config)
+                # An ordinary engine may resolve under the native CUSTOM slot
+                # as well; the vendor platform answers both.
+                assert (
+                    selector_mod._cached_get_attn_backend(
+                        AttentionBackendEnum.CUSTOM, selector_config
+                    )
+                    is backend
+                )
+
+                # A GR engine in the same process: its Worker writes the Beam
+                # intent into the native field, and the seam answers CUSTOM
+                # with Beam only while that engine is being built.
+                assert install_gr_platform_on_worker(beam_config) is False
+                assert beam_config.attention_config.backend is AttentionBackendEnum.CUSTOM
+                with set_current_vllm_config(beam_config):
+                    beam_backend = selector_mod._cached_get_attn_backend(
+                        AttentionBackendEnum.CUSTOM, selector_config
+                    )
+                assert selector_mod._cached_get_attn_backend(None, selector_config) is backend
+
+                # The GR engine finished building its attention layers. An
+                # ordinary engine that uses the native CUSTOM slot, resolved
+                # afterwards in the same process and with the same selector
+                # geometry, must be answered by the vendor platform again.
+                fence_attention_selection_cache()
+                assert (
+                    selector_mod._cached_get_attn_backend(
+                        AttentionBackendEnum.CUSTOM, selector_config
+                    )
+                    is backend
+                )
             finally:
                 clear_ascend_config()
     finally:
         op_registry_oot.clear()
         op_registry_oot.update(saved_registry)
         ascend_utils._ASCEND_CUSTOMOP_IS_REIGISTERED = saved_flag
+        vllm_platforms.current_platform = saved_platform
+        selector_mod._cached_get_attn_backend.cache_clear()
 
     assert backend is not BeamAttentionBackend
     assert backend.__module__.startswith("vllm_ascend.")
     assert config.cache_config.block_size in backend.get_supported_kernel_block_sizes()
+    assert beam_backend is BeamAttentionBackend

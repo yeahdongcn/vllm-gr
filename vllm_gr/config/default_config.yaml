@@ -50,6 +50,11 @@ gr:
   #     tokenizer: "sha256:<tokenizer-digest>" # Use tokenizer_digest printed by the builder, including sha256:.
 
   # Common: scheduling and graph capture
+  user_kv:
+    enabled: false                        # Offline single-prompt Ascend history residency.
+    namespace: null
+    max_users: null
+    max_blocks: null
   beam_batch_sizes: [1, 2, 4]              # Shared policy: HTTP atomic Beam batches and CUDA V1/V2 Prefill/Decode capture.
                                            # Strictly increasing integers in 1..8; maximum atomic Beam batch is 8.
                                            # Defaults enable 1, 2, 4; add 8 explicitly to enable that HTTP batch size.
@@ -77,13 +82,15 @@ gr:
 
   # GPU: CUDA graphs and vocabulary projection
   adapter_cache_enabled: false             # Cache execution adapters by B; V1 retains buffers for multiple captured B values.
+  enable_radix_topk: false                 # Opt into Radix Top-K for fixed-width CUDA Beam Decode selection.
   prefill_flash_attn_version: auto         # auto: upgrade eligible FA2 to FA3; 2 or 3: explicit version; null: follow Decode.
   unconstrained_head_layout: transposed    # Cache a transposed LM head using extra weight memory; null: original layout.
                                            # Unconstrained, unquantized FP16/BF16 Qwen3 only; TP=PP=1 and no LoRA.
-  head_slice: auto                         # auto: choose by row count; 0: disable; positive: vocabulary columns per slice.
-                                           # Explicit slice sizes must align to the kernel granularity.
+  head_slice: auto                         # CUDA Beam: auto by row count; 0 disables; positive requests a tile width.
+                                           # Tile sizes are aligned to the selected reducer's granularity.
   head_slice_min_rows: 1024                # Minimum logits rows for automatic slicing; nonnegative.
-  head_slice_max_mb: 128                   # Temporary logits budget per slice in MiB; 0: disable budget-based shrinking.
+  head_slice_max_mb: 128                   # Slice budget in MiB; 0 disables budget-based shrinking.
+                                           # Constrained slicing also budgets candidate and normalization storage.
   topk_keep: 8                             # Local candidates per vocabulary block in CUDA unconstrained Top-K; 1..256.
                                            # Smaller values reduce merging; exact repair preserves the requested result count.
   topk_select: i64                         # i64: full 64-bit sort keys; i32: short-key preselection with exact boundary repair.

@@ -87,25 +87,14 @@ def _patch_scheduler_reset_prefix_cache(scheduler_cls) -> None:
 
     @wraps(original_reset)
     def patched_reset_prefix_cache(self, *args, **kwargs):
-        reset_running_requests = kwargs.get("reset_running_requests", args[0] if args else False)
-        from vllm_gr.v1.core.sched.beam_session import GRResourceStatus, GRSessionStatus
+        from vllm_gr.v1.core.sched.beam_async_scheduler import reset_gr_prefix_cache
 
-        # Native forced reset cannot safely preempt active GR resources. Weight
-        # updates may leave unstarted sessions queued after pause/drain, so allow
-        # cache clearing for those while still rejecting executing/retiring work.
-        sessions = getattr(self, "_gr_v1_sessions", {}).values()
-        if reset_running_requests and any(
-            session.status is not GRSessionStatus.WAITING
-            or session.resource_status is not GRResourceStatus.WAITING
-            or session.in_flight_stages
-            for session in sessions
-        ):
-            logger.warning(
-                "Rejecting reset_prefix_cache(reset_running_requests=True) "
-                "while GR sessions are active"
-            )
-            return False
-        return original_reset(self, *args, **kwargs)
+        reset_running_requests = kwargs.get("reset_running_requests", args[0] if args else False)
+        return reset_gr_prefix_cache(
+            self,
+            lambda: original_reset(self, *args, **kwargs),
+            reset_running_requests=reset_running_requests,
+        )
 
     setattr(patched_reset_prefix_cache, _GR_RESET_PREFIX_CACHE_PATCH_MARKER, True)
     scheduler_cls.reset_prefix_cache = patched_reset_prefix_cache
@@ -396,6 +385,7 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
         _close_gr_session,
         _gr_session_ready_to_finalize,
         _gr_terminal_result,
+        publish_user_kv_history,
     )
     from vllm_gr.v1.core.sched.beam_session import GRSessionStatus
 
@@ -412,7 +402,7 @@ def _finalize_ready_gr_session(scheduler, result, session) -> None:
                 _suppress_native_terminal(result, member_id, member_output)
         return
 
-    terminal_result = _gr_terminal_result(session)
+    terminal_result = publish_user_kv_history(scheduler, session, _gr_terminal_result(session))
     native_requests = {
         member_id: scheduler.requests.get(member_id) for member_id in session.request_ids
     }
@@ -484,7 +474,10 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
     @wraps(_original_update)
     def patched_update_from_output(self, scheduler_output, model_runner_output, *args, **kwargs):
         from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
-        from vllm_gr.v1.core.sched.beam_async_scheduler import consume_gr_retirement
+        from vllm_gr.v1.core.sched.beam_async_scheduler import (
+            consume_gr_retirement,
+            user_kv_admission_failure_to_finalize,
+        )
 
         retired_session = consume_gr_retirement(self, scheduler_output, model_runner_output)
         gr_stages = getattr(scheduler_output, GR_STAGE_OUTPUT_ATTR, {})
@@ -539,6 +532,9 @@ def _patch_scheduler_update_from_output(scheduler_cls) -> None:
 
         if retired_session is not None and retired_session.terminal_result_pending:
             updated_sessions.append(retired_session)
+        admission_failure = user_kv_admission_failure_to_finalize(self)
+        if admission_failure is not None:
+            updated_sessions.append(admission_failure)
         for outputs in result.values():
             for output in outputs.outputs:
                 if output.request_id in dispatched_sessions:

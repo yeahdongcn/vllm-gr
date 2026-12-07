@@ -53,6 +53,54 @@ retained width and then use cascade reorder. Two winners with the same parent
 inherit the same suffix so far and can append distinct tokens at the next
 step; both still read the request's paged prompt KV.
 
+If the same-step fast path is unavailable before dispatch, the worker delegates
+to the session's reorder dispatcher. In `xllm` mode, the dispatcher still calls
+`select_unshared_kv` for full-width parents sorted by source beam. It uses
+cascade reorder for sub-width or unsorted parents.
+
+If a native reorder raises, the worker propagates the error without retrying or
+advancing the affected sessions' `decode_step`. The call may already have
+modified KV in some requests or layers. Decision buffers and the worker-side
+step counter have already been updated, so the affected execution cannot safely
+resume.
+
+### Candidate selection
+
+In the default full-vocabulary mode, each parent row is normalized in FP32 over
+its complete finite model vocabulary before Top-K truncation. A temperature
+of zero uses unscaled logits. Positive temperatures scale the logits before
+normalization. A token's log probability stays the same when only the
+requested candidate count changes.
+
+The initial selector is a native PyTorch baseline that sorts the complete
+vocabulary. Its purpose is functional support; no performance improvement over
+constrained selection is implied. Large vocabularies and wide Beam batches can
+make this selection step substantial.
+
+NaN and infinite logits are excluded. When fewer than K finite tokens are
+available, remaining slots have `valid_mask=False` and a score of negative
+infinity. A completely invalid row produces no valid candidates. Exact score ties
+prefer the smaller token ID. These guards make the candidate contract explicit;
+they do not imply bitwise parity across different model kernels or devices.
+
+### SID stage selection
+
+With [SID token families enabled](../../configuration/README.md#sid-token-families-without-a-catalog),
+Prefill selects SA, the first Decode selects SB, and the second selects SC.
+The engine validates the tokenizer's family IDs and retains all members;
+family sizes and ID continuity are not hardcoded. A checkpoint with 8192
+tokens per family projects to 8192 columns per stage. This path constructs no
+catalog artifact or fully connected triples and does not call constrained TopK.
+
+The NPU stage projection owns three weight caches and refreshes them through
+the weight-update lifecycle. Ordinary generation and startup dummy calls use
+the full LM head.
+
+Each parent is normalized across the complete current SID family before Top-K.
+This matches a full projection with other families masked before softmax;
+it differs from normalization across the full vocabulary. Compare sliced and
+full heads with the same stage domain when checking correctness.
+
 ### Caller-owned XAttention output
 
 A homogeneous incremental Beam batch can write directly to a caller-supplied
@@ -87,7 +135,8 @@ configured separately. Dynamic Beam schedules can capture additional exact
 Decode input widths. Replay checks the batch size, input width and physical
 token bucket against the capture. When a condition is unmet, dispatch keeps
 native PIECEWISE or eager execution as applicable. See the
-[ModelRunner dispatch code](../../../vllm_gr/v1/worker/npu/npu_model_runner_patch.py)
+[Ascend GR ModelRunner](../../../vllm_gr/v1/worker/npu/model_runner.py) and its
+[dispatch helpers](../../../vllm_gr/v1/worker/npu/npu_model_runner_patch.py)
 for the exact checks.
 
 ## Configuration
@@ -99,20 +148,93 @@ for the exact checks.
 | `cascade` | Always use separate prefix and suffix attention with a merge. |
 
 `gr.beam_graph_enabled` allows Beam Decode graph use. Device requirements and
-serving settings are in [Beam search on NPU](../../user_guide/beam_search_npu.md).
+serving settings are in [Ascend execution limits](../../configuration/README.md#ascend-npu-execution-limits).
 
 ## Performance
 
 XAttention combines prefix and suffix attention in one operator. On compatible
 batches, the optional output binding also removes a temporary allocation and a
-copy. The [binding verification steps](../../user_guide/beam_search_npu.md#optional-xattention-output-binding)
+copy. The [binding verification steps](#optional-xattention-output-binding)
 show how to compare outputs on an Ascend device and check graph replay.
 
 ## Validation
 
-The [Ascend attention parity tests](../../../tests/kernels/test_beam_attn_npu_xllm_parity.py)
+The experimental full-vocabulary path has five- and six-token model validation
+for Qwen3-0.6B-OneRecVocab BF16, B=1/W=128, eight KV heads, head dimension 128,
+ModelRunner V1, and eager and FULL Decode Graph execution. This does not
+establish support for other model geometries or arbitrary generation horizons.
+Six-token generation uses one output-producing Prefill and five Decode
+forwards. [Startup admission](../../configuration/README.md#full-vocabulary-generation)
+checks capacity independently of a request's length.
+
+Run the focused regressions in the complete Ascend environment:
+
+```bash
+python -m pytest tests/v1/engine/test_unconstrained_beam_npu.py \
+  tests/v1/engine/test_unconstrained_runner_config_npu.py \
+  tests/ops/npu/test_npu_sid_stage_vocab.py \
+  tests/engine/test_sid_stage_config_npu.py \
+  tests/v1/worker/test_sid_stage_loading_npu.py \
+  tests/ops/test_stage_logits_npu.py \
+  tests/entrypoints/beam_search/test_beam_search_input_processor.py \
+  tests/v1/worker/test_model_runner_patch_npu.py \
+  tests/kernels/test_unconstrained_topk_npu.py \
+  tests/kernels/test_sid_stage_topk_npu.py
+```
+
+The [Ascend attention parity tests](../../../tests/kernels/test_beam_attn_xllm_parity_npu.py)
 compare xllm with cascade; the [binding tests](../../../tests/ops/npu/test_npu_xattention_out_binding.py)
 cover discovery of the optional `vllm_gr_xattention_out_ext` extension.
+
+## Optional XAttention output binding
+
+The [caller-owned output path](#caller-owned-xattention-output)
+uses a separate extension around the installed kernel. The build needs the
+xllm-ops helper header `test/python_test/pytorch_npu_helper.hpp` and checks
+the runtime versions before compiling.
+
+Run these commands inside the prepared NPU environment, from the vLLM-GR
+repository root after completing [Ascend installation](../../getting_started/installation/npu.md).
+Set `XLLM_OPS_DIR` to the source checkout used to build the
+installed xllm-ops library. Keep the CANN and custom operator environment
+loaded in the current shell.
+
+```bash
+export XLLM_OPS_DIR=/path/to/the/installed/xllm-ops/source
+export XATTENTION_OUT_BUILD="$PWD/build/xattention-out"
+
+# Inspect the build plan. This command does not compile or install anything.
+python tools/npu/xattention_out/build.py \
+  --xllm-ops-dir "$XLLM_OPS_DIR" \
+  --output-dir "$XATTENTION_OUT_BUILD"
+
+# Build the optional binding in a fresh directory.
+python tools/npu/xattention_out/build.py \
+  --execute \
+  --xllm-ops-dir "$XLLM_OPS_DIR" \
+  --output-dir "$XATTENTION_OUT_BUILD"
+
+export PYTHONPATH="$XATTENTION_OUT_BUILD/lib:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python -c 'import torch_npu, custom_ops_lib, vllm_gr_xattention_out_ext as m; print(m.__file__)'
+```
+
+Keep the receipt next to the binary and the output directory on `PYTHONPATH`
+for spawned workers. Restart the engine after changing the extension. To use
+the allocating route, start the engine without that directory on `PYTHONPATH`.
+
+Validate against the installed allocating kernel in the prepared environment:
+
+```bash
+VLLM_GR_TARGET_DEVICE=npu python -m pytest \
+  tests/ops/npu/test_npu_xattention_out.py \
+  tests/ops/npu/test_npu_xattention_out_binding.py -q
+VLLM_GR_TARGET_DEVICE=npu VLLM_GR_TEST_XATTENTION_OUT_REQUIRED=1 \
+  python -m pytest tests/kernels/test_x_attention_out_npu.py -q
+```
+
+The required-addon device test checks parity and graph replay and fails
+when the extension is unavailable. Full-model validation depends on the
+intended request geometry and catalog.
 
 ## Source map
 

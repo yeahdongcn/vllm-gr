@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -13,32 +14,43 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 
 from vllm_gr.v1.attention.backends import beam_attn_metadata_layout as layout
 from vllm_gr.v1.attention.backends import beam_attn_metadata_tensors as tensors
+from vllm_gr.v1.attention.backends.ascend.metadata import (
+    AscendBeamAttentionMetadataBuilder,
+)
 from vllm_gr.v1.attention.backends.beam_attn_metadata import (
     BeamAttentionMetadata,
     BeamAttentionMetadataBuilder,
-    build_async,
 )
 from vllm_gr.v1.attention.backends.beam_attn_metadata_tensors import BeamTensorBuffers
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    CudaBeamAttentionMetadata,
+    CudaBeamAttentionMetadataBuilder,
+    build_async,
+)
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 
 
-def _make_builder(block_size: int = 2) -> BeamAttentionMetadataBuilder:
-    builder = object.__new__(BeamAttentionMetadataBuilder)
+def _make_builder(
+    block_size: int = 2,
+    *,
+    builder_cls: type[BeamAttentionMetadataBuilder] = BeamAttentionMetadataBuilder,
+) -> BeamAttentionMetadataBuilder:
+    builder = object.__new__(builder_cls)
     builder.vllm_config = SimpleNamespace(speculative_config=None)
     builder.device = torch.device("cpu")
     builder.block_size = block_size
-    builder.aot_schedule = False
-    builder.aot_sliding_window = None
-    builder.use_full_cuda_graph = False
-    builder.max_cudagraph_size = None
-    builder.max_num_splits = 0
+    if isinstance(builder, CudaBeamAttentionMetadataBuilder):
+        builder.aot_schedule = False
+        builder.aot_sliding_window = None
+        builder.use_full_cuda_graph = False
+        builder.max_cudagraph_size = None
+        builder.max_num_splits = 0
+    if isinstance(builder, AscendBeamAttentionMetadataBuilder):
+        builder.npu_causal_atten_mask = None
     builder.num_heads_q = 8
     builder.num_kv_heads = 2
-    builder._is_cuda = False
-    builder._is_npu = False
     builder._fixed_buffers = False
     builder._tensor_buffers = BeamTensorBuffers()
-    builder.npu_causal_atten_mask = None
     return builder
 
 
@@ -124,13 +136,20 @@ def test_async_layout_rejects_over_capacity_block_table() -> None:
 
 
 @pytest.mark.l1  # type: ignore[misc]
-def test_builder_init_allocates_fixed_tensor_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("use_v2", [False, True])  # type: ignore[misc]
+@pytest.mark.parametrize(
+    "builder_cls", [CudaBeamAttentionMetadataBuilder, AscendBeamAttentionMetadataBuilder]
+)  # type: ignore[misc]
+def test_builder_init_allocates_fixed_tensor_buffers(
+    monkeypatch: pytest.MonkeyPatch, builder_cls: type[BeamAttentionMetadataBuilder], use_v2: bool
+) -> None:
     from vllm.v1.attention.backend import AttentionMetadataBuilder
 
     from vllm_gr.config import GRConfig
     from vllm_gr.v1.attention.backends import beam_attn_metadata as metadata
 
     sentinel = BeamTensorBuffers()
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
     monkeypatch.setattr(
         AttentionMetadataBuilder,
         "__init__",
@@ -145,11 +164,12 @@ def test_builder_init_allocates_fixed_tensor_buffers(monkeypatch: pytest.MonkeyP
         classmethod(
             lambda cls, config: SimpleNamespace(
                 beam_max_width=4,
-                beam_worker_decision=False,
+                beam_worker_decision=True,
             )
         ),
     )
     vllm_config = SimpleNamespace(
+        use_v2_model_runner=use_v2,
         model_config=SimpleNamespace(
             get_num_attention_heads=lambda parallel_config: 8,
             get_num_kv_heads=lambda parallel_config: 2,
@@ -164,14 +184,16 @@ def test_builder_init_allocates_fixed_tensor_buffers(monkeypatch: pytest.MonkeyP
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16),
     )
-    builder = BeamAttentionMetadataBuilder(
+    builder = builder_cls(
         kv_cache_spec=SimpleNamespace(dtype=torch.float16, block_size=2),
         layer_names=["layer"],
         vllm_config=vllm_config,
-        device=torch.device("cuda"),
+        device=torch.device("cpu"),
     )
 
     assert builder._fixed_buffers is True
+    if isinstance(builder, CudaBeamAttentionMetadataBuilder):
+        assert builder._v2_gr_prefill_capture is use_v2
     assert builder._tensor_buffers is sentinel
     assert builder._tensor_context().buffers is sentinel
 
@@ -669,8 +691,11 @@ def test_async_metadata_upload_keeps_each_pending_host_payload_independent(
 def test_only_npu_incremental_geometry_uses_async_upload(
     monkeypatch: pytest.MonkeyPatch, is_npu: bool
 ) -> None:
-    builder = _make_fixed_builder()
-    builder._is_npu = is_npu
+    builder = _make_fixed_builder(
+        builder_cls=AscendBeamAttentionMetadataBuilder
+        if is_npu
+        else CudaBeamAttentionMetadataBuilder
+    )
     transfers = []
 
     def upload(ctx: Any, entries: Any, *, non_blocking: bool = False) -> None:
@@ -700,9 +725,8 @@ def test_npu_async_metadata_upload_survives_pinned_allocator_reuse() -> None:
     pytest.importorskip("torch_npu")
     if not hasattr(torch, "npu") or not torch.npu.is_available():
         pytest.skip("Ascend NPU is not available")
-    builder = _make_builder()
+    builder = _make_builder(builder_cls=AscendBeamAttentionMetadataBuilder)
     builder.device = torch.device("npu")
-    builder._is_npu = True
     with torch.inference_mode():
         builder._tensor_buffers.h2d_host = torch.zeros(64, dtype=torch.int32, pin_memory=True)
         builder._tensor_buffers.h2d_dev = torch.zeros(64, dtype=torch.int32, device="npu")
@@ -738,9 +762,11 @@ def test_npu_async_metadata_upload_survives_pinned_allocator_reuse() -> None:
             assert second.cpu().tolist() == values[8:]
 
 
-def _make_fixed_builder() -> BeamAttentionMetadataBuilder:
+def _make_fixed_builder(
+    *, builder_cls: type[BeamAttentionMetadataBuilder] = BeamAttentionMetadataBuilder
+) -> BeamAttentionMetadataBuilder:
     """Builder with fixed-address CPU buffers enabled (CUDA-graph-like path)."""
-    builder = _make_builder()
+    builder = _make_builder(builder_cls=builder_cls)
     builder._fixed_buffers = True
     # Preallocate the fixed-address metadata buffers on CPU.
     max_segs = 8
@@ -774,9 +800,11 @@ def test_prefix_block_table_view_requires_npu_incremental_identity_rows(
     request_rows: list[int],
 ) -> None:
     """Basic slicing preserves B1/B4 block rows, cache hits and new requests."""
-    builder = _make_fixed_builder()
-    builder._is_npu = is_npu
-    builder._is_cuda = not is_npu
+    builder = _make_fixed_builder(
+        builder_cls=AscendBeamAttentionMetadataBuilder
+        if is_npu
+        else CudaBeamAttentionMetadataBuilder
+    )
     builder._tensor_buffers.prefix_block_table = torch.zeros((4, 8), dtype=torch.int32)
     builder._tensor_buffers.suffix_cu_seqlens_q = torch.zeros(16, dtype=torch.int32)
     builder._tensor_buffers.suffix_cu_seqlens_k = torch.zeros(16, dtype=torch.int32)
@@ -821,7 +849,6 @@ def test_prefix_block_table_view_requires_npu_incremental_identity_rows(
             prefix_req_idxs_cpu=request_rows,
             max_prefix_blocks_count=max_columns,
             device=torch.device("cpu"),
-            max_num_splits=0,
             geom_key=key,
             decode_step=step if incremental else None,
         )[5]
@@ -850,8 +877,7 @@ def test_prefix_block_table_view_requires_npu_incremental_identity_rows(
 def test_npu_mixed_metadata_keeps_indexed_block_rows_and_synchronous_upload(
     monkeypatch: pytest.MonkeyPatch, beam_first: bool
 ) -> None:
-    builder = _make_fixed_builder()
-    builder._is_npu = True
+    builder = _make_fixed_builder(builder_cls=AscendBeamAttentionMetadataBuilder)
     req_ids = ["beam", "ordinary"] if beam_first else ["ordinary", "beam"]
     beam_index = req_ids.index("beam")
     common = _common_metadata([0, 2, 4], [3, 3], [[1, 2, 3, 4], [5, 6, 7, 8]])
@@ -1075,7 +1101,6 @@ def test_incremental_seqlens_through_create_beam_tensors() -> None:
             prefix_req_idxs_cpu=[0],
             max_prefix_blocks_count=2,
             device=torch.device("cpu"),
-            max_num_splits=0,
             geom_key=geom_key,
             decode_step=step,
         )
@@ -1122,7 +1147,6 @@ def test_create_beam_tensors_geom_key_arrange_contiguity() -> None:
             prefix_req_idxs_cpu=[0],
             max_prefix_blocks_count=2,
             device=torch.device("cpu"),
-            max_num_splits=0,
             geom_key=geom_key,
             decode_step=0,
         )
@@ -1159,7 +1183,6 @@ def test_create_beam_tensors_explicit_contiguous_flag_skips_scan() -> None:
             prefix_req_idxs_cpu=[0],
             max_prefix_blocks_count=2,
             device=torch.device("cpu"),
-            max_num_splits=0,
             geom_key=geom_key,
             decode_step=0,
             **kw,
@@ -1257,7 +1280,17 @@ def test_beam_mappings_fixed_cumsum_cached_per_geom() -> None:
     assert m2.suffix_cu_seqlens_q == [1, 2]
 
 
-def test_build_geometry_hit_fast_path_replays_layout() -> None:
+@pytest.mark.parametrize(  # type: ignore[misc]
+    "builder_cls",
+    [
+        BeamAttentionMetadataBuilder,
+        CudaBeamAttentionMetadataBuilder,
+        AscendBeamAttentionMetadataBuilder,
+    ],
+)
+def test_build_geometry_hit_fast_path_replays_layout(
+    monkeypatch: pytest.MonkeyPatch, builder_cls: type[BeamAttentionMetadataBuilder]
+) -> None:
     """A second decode step with the same geometry replays the cached layout.
 
     Frame 1 (miss) runs segmentation + std/beam mappings and registers the
@@ -1273,7 +1306,15 @@ def test_build_geometry_hit_fast_path_replays_layout() -> None:
             return 2
 
     session = SimpleNamespace(is_active=True, context=SimpleNamespace(registry=_Registry()))
-    builder = _make_builder()
+    builder = _make_builder(builder_cls=builder_cls)
+    scheduler = Mock(side_effect=lambda **kwargs: {"query_len": kwargs["max_seqlen_q"]})
+    if builder_cls is CudaBeamAttentionMetadataBuilder:
+        from vllm_gr.v1.attention.backends.cuda import metadata as cuda_metadata
+
+        builder.aot_schedule = True
+        builder.headdim = 64
+        builder.kv_cache_dtype = torch.float16
+        monkeypatch.setattr(cuda_metadata, "get_scheduler_metadata", scheduler)
 
     def run_build(step: int) -> BeamAttentionMetadata:
         beam_data = {
@@ -1297,6 +1338,7 @@ def test_build_geometry_hit_fast_path_replays_layout() -> None:
 
     # Frame 1 (decode_step=0): full path, registers the layout.
     m1 = run_build(0)
+    assert type(m1) is builder_cls.metadata_cls
     assert m1.suffix_seqlens_kv_cpu == [1, 1, 1, 1]
     assert m1.suffix_cu_seqlens_kv_cpu == [1, 2, 3, 4]
     assert m1.is_beam_decode is True
@@ -1306,6 +1348,14 @@ def test_build_geometry_hit_fast_path_replays_layout() -> None:
     # Frame 2 (decode_step=2): geometry hit — the cached layout is replayed
     # with THIS frame's step; suffix lists and scalars step forward.
     m2 = run_build(2)
+    assert type(m2) is type(m1)
+    if builder_cls is CudaBeamAttentionMetadataBuilder:
+        scheduler.assert_called_once()
+        assert isinstance(m1, CudaBeamAttentionMetadata)
+        assert isinstance(m2, CudaBeamAttentionMetadata)
+        assert m2.prefix_scheduler_metadata is m1.prefix_scheduler_metadata
+    else:
+        assert not hasattr(m2, "prefix_scheduler_metadata")
     assert m2.suffix_seqlens_kv_cpu == [3, 3, 3, 3]
     assert m2.suffix_cu_seqlens_kv_cpu == [3, 6, 9, 12]
     assert m2.incremental_suffix_kv_len == 3
@@ -1334,6 +1384,11 @@ def test_build_geometry_hit_fast_path_replays_layout() -> None:
     finally:
         BEAM_DATA_VAR.reset(token)
     assert m3.suffix_seqlens_kv_cpu == [1, 1]
+    if builder_cls is CudaBeamAttentionMetadataBuilder:
+        assert scheduler.call_count == 2
+        assert isinstance(m1, CudaBeamAttentionMetadata)
+        assert isinstance(m3, CudaBeamAttentionMetadata)
+        assert m3.prefix_scheduler_metadata is not m1.prefix_scheduler_metadata
 
 
 def test_geometry_cache_evicts_finished_session_entries() -> None:
@@ -1449,7 +1504,9 @@ def test_block_table_copied_set_eviction_survives_fixed_buffers() -> None:
 
 @pytest.mark.parametrize("batch_size", [1, 4])  # type: ignore[misc]
 @pytest.mark.parametrize("is_npu", [False, True])  # type: ignore[misc]
-def test_incremental_identity_rows_are_proved_only_for_npu(batch_size: int, is_npu: bool) -> None:
+def test_incremental_identity_rows_are_proved_for_each_backend(
+    batch_size: int, is_npu: bool
+) -> None:
     """The device-view opt-in is derived from the current host row layout."""
     width = 2
     rows = batch_size * width
@@ -1471,9 +1528,11 @@ def test_incremental_identity_rows_are_proved_only_for_npu(batch_size: int, is_n
         attention_width=rows,
         context=SimpleNamespace(registry=SimpleNamespace(get_slot=lambda _request: 0)),
     )
-    builder = _make_builder()
-    builder._is_npu = is_npu
-    builder._is_cuda = not is_npu
+    builder = _make_builder(
+        builder_cls=AscendBeamAttentionMetadataBuilder
+        if is_npu
+        else CudaBeamAttentionMetadataBuilder
+    )
     common = _common_metadata(
         list(range(0, rows + 1, width)),
         [4 + width] * batch_size,
@@ -1489,13 +1548,12 @@ def test_incremental_identity_rows_are_proved_only_for_npu(batch_size: int, is_n
 
     assert metadata.prefix_indices is not None
     assert metadata.prefix_indices.tolist() == list(range(rows))
-    assert metadata.npu_prefix_rows_are_identity is is_npu
+    assert metadata.prefix_rows_are_identity is True
 
 
 def test_identity_row_proof_is_not_reused_for_same_shape_changed_prefix() -> None:
     """Losing cached prefix blocks changes routing without changing B or W."""
-    builder = _make_builder()
-    builder._is_npu = True
+    builder = _make_builder(builder_cls=AscendBeamAttentionMetadataBuilder)
     session = SimpleNamespace(
         is_active=True,
         beam_width=2,
@@ -1528,9 +1586,9 @@ def test_identity_row_proof_is_not_reused_for_same_shape_changed_prefix() -> Non
     first = build(4)
     changed = build(0)
     restored = build(4)
-    assert first.npu_prefix_rows_are_identity
-    assert not changed.npu_prefix_rows_are_identity
-    assert restored.npu_prefix_rows_are_identity
+    assert first.prefix_rows_are_identity
+    assert not changed.prefix_rows_are_identity
+    assert restored.prefix_rows_are_identity
 
 
 pytestmark = pytest.mark.cpu_test

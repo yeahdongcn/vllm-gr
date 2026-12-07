@@ -20,6 +20,18 @@ def token_digest(tokens):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def prompt_workload_digest(token_hashes, begin_token_id, end_token_id):
+    """Bind ordered input tokens and the actual SID boundary token IDs."""
+    payload = {
+        "format": "beam_recall_prompts_v1",
+        "prompts": list(token_hashes),
+        "begin_token_id": int(begin_token_id),
+        "end_token_id": int(end_token_id),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
 def model_file_manifest(model):
     """Record all regular snapshot files, following HF's file symlinks."""
     root = Path(model)

@@ -13,12 +13,15 @@ from typing import Any
 import torch
 
 from vllm_gr.config.models import deployment_for, runtime_constraint_table
-from vllm_gr.constraints.versioned_table import VersionedConstraintTable
+from vllm_gr.constraints.versioned_table import (
+    VersionedConstraintTable,
+    current_backend,
+)
 
 
 def _sync(runner: Any) -> None:
-    device = torch.device(runner.device)
-    if device.type != "cpu":
+    device = getattr(runner, "device", None)
+    if device is not None and torch.device(device).type != "cpu":
         torch.accelerator.synchronize(device)
 
 
@@ -38,7 +41,7 @@ def _load_trie(runner: Any, path: str) -> Any:
         device=torch.device(runner.device),
         vocab_size=runner.model_config.get_vocab_size(),
         dtype=runner.model_config.dtype,
-        max_rows=runner.constraint_backend.info.max_rows,
+        max_rows=current_backend(runner.constraint_backend).info.max_rows,
     )
     return backend
 
@@ -64,11 +67,31 @@ def versioned_constraint_table(
         return candidate
 
     settings = deployment_for(getattr(runner, "vllm_config", None))
+    before_publish: Callable[[Any], None] | None = None
+    device = getattr(runner, "device", None)
+    if device is not None and torch.device(device).type == "cuda":
+        from vllm_gr.config import GRConfig, resolve_candidate_width
+        from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
+            prewarm_streaming_constrained_head,
+        )
+
+        def prepare_streaming(candidate: Any) -> None:
+            config = GRConfig.from_vllm_config(runner.vllm_config)
+            if config.beam_max_width is not None:
+                prewarm_streaming_constrained_head(
+                    runner, candidate, resolve_candidate_width(config)
+                )
+
+        # Prewarm is a publication requirement, not a best-effort probe.
+        # On failure the manager closes the candidate and keeps the old table.
+        before_publish = prepare_streaming
+
     return VersionedConstraintTable(
         backend,
         loader=load,
         retention_seconds=settings.trie_retention_seconds,
         before_release=lambda: _sync(runner),
+        before_publish=before_publish,
     )
 
 

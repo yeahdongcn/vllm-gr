@@ -18,6 +18,7 @@ from vllm_gr.config import (
     gr_config_from_mapping,
     validation,
 )
+from vllm_gr.config.models import UserKVConfig
 from vllm_gr.config.schema import ConfigFieldSpec, config_default, config_fields
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.l1]
@@ -94,6 +95,14 @@ def test_default_factory_values_are_not_shared() -> None:
     second = config_default(FactoryConfig, "sizes")
     assert first == second == []
     assert first is not second
+
+
+def test_user_kv_mapping_accepts_declared_settings_and_rejects_unknown_keys() -> None:
+    settings = {"enabled": True, "namespace": "test", "max_users": 2, "max_blocks": 4}
+    assert validation.validate_user_kv(settings) == UserKVConfig(True, "test", 2, 4)
+    assert validation.validate_user_kv({}) == UserKVConfig()
+    with pytest.raises(ValueError, match="mapping of user KV settings"):
+        validation.validate_user_kv({**settings, "max_pages": 4})
 
 
 def test_config_import_keeps_device_runtime_unloaded() -> None:

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import asdict
 from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -633,21 +634,22 @@ def test_restore_route_preserves_preinstalled_fallback(
 
 
 @pytest.mark.parametrize(  # type: ignore[misc]
-    ("device", "tokens", "width", "budget", "boundaries", "batched"),
+    ("decode_rows", "tokens", "width", "budget", "boundaries", "batched"),
     [
         # Adjusted budget (public budget minus boundary tokens) above one
         # needs Decode rows; at or below one the request is Prefill-only.
-        ("npu", 512, 256, 5, ("begin",), False),
-        ("npu:0", 1023, 256, 5, ("begin",), False),
-        ("npu", 1024, 256, 5, ("begin",), True),
-        ("npu", 512, 128, 5, ("begin",), True),
-        ("npu", 512, 256, 3, ("begin",), False),
-        ("npu", 512, 256, 4, ("begin", "end"), False),
-        ("npu", 512, 256, 2, ("begin",), True),
-        ("npu", 512, 256, 3, ("begin", "end"), True),
-        ("cuda", 512, 256, 5, ("begin",), True),
+        (512, 512, 256, 5, ("begin",), False),
+        (1023, 1023, 256, 5, ("begin",), False),
+        (1024, 1024, 256, 5, ("begin",), True),
+        (512, 512, 128, 5, ("begin",), True),
+        (512, 512, 256, 3, ("begin",), False),
+        (512, 512, 256, 4, ("begin", "end"), False),
+        (512, 512, 256, 2, ("begin",), True),
+        (512, 512, 256, 3, ("begin", "end"), True),
+        (None, 512, 256, 5, ("begin",), True),
     ],
 )
+@pytest.mark.parametrize("device", ["cuda", "npu", "privateuseone"])  # type: ignore[misc]
 def test_decode_capacity_is_checked_before_batch_submission(
     monkeypatch: pytest.MonkeyPatch,
     make_serving: Callable[..., _BatchSelf],
@@ -655,6 +657,7 @@ def test_decode_capacity_is_checked_before_batch_submission(
     delegate: list[Any],
     logged: Mock,
     device: str,
+    decode_rows: int | None,
     tokens: int,
     width: int,
     budget: int,
@@ -664,7 +667,30 @@ def test_decode_capacity_is_checked_before_batch_submission(
     serving = make_serving(
         max_num_batched_tokens=tokens, prompt_lengths=dict.fromkeys(range(4), 16)
     )
-    serving.engine_client.vllm_config.device_config = SimpleNamespace(device=device)
+    from vllm_gr import platforms
+    from vllm_gr.platforms.admission import BeamLimits
+
+    native = serving.engine_client.vllm_config
+    native.device_config = SimpleNamespace(device=device)
+    native.additional_config = {
+        "vllm_gr_limits": asdict(
+            BeamLimits(
+                device_type=None,
+                max_decode_rows=decode_rows,
+                retain_candidate_widths=False,
+                constraint_backend=None,
+                runner_generation="v1",
+                local_kv_heads=None,
+                head_size=None,
+            )
+        )
+    }
+
+    # A remote frontend consumes the worker's snapshot on any host device.
+    def unavailable() -> None:
+        raise AssertionError("remote frontend must not discover a local hardware provider")
+
+    monkeypatch.setattr(platforms, "get_current_gr_platform", unavailable)
     monkeypatch.setattr(patch_module, "get_max_tokens", lambda *_args, **_kwargs: budget)
     xargs = {"begin_token": 1} if "begin" in boundaries else {}
     if "end" in boundaries:
@@ -679,7 +705,7 @@ def test_decode_capacity_is_checked_before_batch_submission(
         assert result == "original"
         assert not serving.beam_calls
         assert delegate == [request]
-        assert "NPU Decode" in _declines(logged)[0][2]
+        assert "Beam Decode" in _declines(logged)[0][2]
 
 
 pytestmark = pytest.mark.cpu_test

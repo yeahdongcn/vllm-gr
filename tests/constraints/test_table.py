@@ -98,10 +98,9 @@ def test_rejects_pair_key_mismatch() -> None:
 def test_rejects_unsorted_or_duplicate_bucket_values() -> None:
     with pytest.raises(ValueError, match="prefix1_values.*strictly"):
         validate_constraint_table(make_table(prefix1_values=np.asarray([4, 2, 5], dtype=np.int32)))
-    with pytest.raises(ValueError, match="prefix2_values.*strictly"):
-        validate_constraint_table(
-            make_table(prefix2_values=np.asarray([1, 1, 3, 1, 4], dtype=np.int32))
-        )
+    for values in ([1, 0, 3, 1, 4], [1, 1, 3, 1, 4]):
+        with pytest.raises(ValueError, match="prefix2_values.*strictly"):
+            validate_constraint_table(make_table(prefix2_values=np.asarray(values, dtype=np.int32)))
 
 
 def test_rejects_token_out_of_vocab() -> None:

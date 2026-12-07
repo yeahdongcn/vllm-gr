@@ -213,6 +213,123 @@ def test_group_compacts_history_from_configured_capacity(
     assert buffers.worker_decode_steps == current_step + 1
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize("request_num", [1, 8])
+@pytest.mark.parametrize("beam_width", [32, 64, 128])
+@pytest.mark.parametrize("current_step", [1, 5])
+def test_beam_search_group_npu_production_widths(
+    request_num: int, beam_width: int, current_step: int
+) -> None:
+    """The deployed width (128) and its dynamic narrowing match the reference."""
+    inputs = _build_inputs(request_num, beam_width, current_step)
+    expected = _beam_search_group_torch(*inputs, current_step, beam_width)
+    actual = custom_ops.beam_search_group(
+        *(tensor.to(DEVICE) for tensor in inputs), current_step, beam_width
+    )
+    torch.npu.synchronize()
+    for npu_tensor, exp_tensor in zip(actual, expected, strict=True):
+        torch.testing.assert_close(npu_tensor.cpu(), exp_tensor, rtol=0, atol=1e-5)
+
+
+def _assert_parent_grouping_contract(
+    inputs: tuple[torch.Tensor, ...],
+    outputs: tuple[torch.Tensor, ...],
+    request_num: int,
+    beam_width: int,
+    current_step: int,
+) -> None:
+    """Check the invariants the same-step KV reorder relies on.
+
+    ``_reorder_kv_same_step`` feeds ``out_token_index`` and the prefix sums to
+    ``select_unshared_kv`` without a sortedness check, so survivors must be
+    grouped by source beam ascending and the prefix must encode exactly those
+    parents.  The vendor kernel does not reproduce the reference's flat-index
+    tie order, so every check here is tie-order independent.
+    """
+    tokens, parents, _, prefix, sequence = (tensor.cpu() for tensor in outputs)
+    tokens = tokens.reshape(request_num, beam_width)
+    parents = parents.reshape(request_num, beam_width)
+    prefix = prefix.reshape(request_num, beam_width)
+    offsets = torch.arange(request_num, dtype=torch.int32).unsqueeze(1) * beam_width
+    local_parents = parents - offsets
+    assert torch.all(local_parents >= 0) and torch.all(local_parents < beam_width)
+    assert torch.all(local_parents[:, 1:] >= local_parents[:, :-1])
+    counts = torch.stack(
+        [torch.bincount(row.long(), minlength=beam_width) for row in local_parents]
+    )
+    torch.testing.assert_close(prefix - offsets, counts.cumsum(1).to(torch.int32), rtol=0, atol=0)
+    top_tokens = inputs[1].reshape(request_num, beam_width, -1).cpu()
+    history = inputs[3].cpu()
+    for request in range(request_num):
+        for beam in range(beam_width):
+            parent = int(local_parents[request, beam])
+            token = int(tokens[request, beam])
+            assert token in top_tokens[request, parent].tolist()
+            assert torch.equal(
+                sequence[request, beam, :current_step], history[request, parent, :current_step]
+            )
+            assert int(sequence[request, beam, current_step]) == token
+
+
+@pytest.mark.l2
+def test_beam_search_group_npu_masked_invalid_candidates() -> None:
+    """Invalid candidates reach the op as ``-inf`` columns.
+
+    The NPU stage runner masks ``~valid_mask`` with ``-inf`` before the
+    decision.  Requests with some valid candidates match the reference exactly;
+    a request whose candidates are all invalid keeps ``-inf`` scores without
+    NaN and stays a valid input for the same-step KV reorder.
+    """
+    request_num, beam_width, current_step = 3, 128, 2
+    inputs = list(_build_inputs(request_num, beam_width, current_step))
+    top_probs = inputs[2]
+    valid = torch.rand(request_num * beam_width, beam_width) > 0.02
+    valid[:beam_width, 3:] = False
+    valid[beam_width : 2 * beam_width] = False
+    top_probs.masked_fill_(~valid, float("-inf"))
+
+    actual = custom_ops.beam_search_group(
+        *(tensor.to(DEVICE) for tensor in inputs), current_step, beam_width
+    )
+    torch.npu.synchronize()
+    _assert_parent_grouping_contract(tuple(inputs), actual, request_num, beam_width, current_step)
+
+    expected = _beam_search_group_torch(*inputs, current_step, beam_width)
+    kept = [0, 2]
+    for exp_tensor, npu_tensor in zip(expected, actual, strict=True):
+        exp_rows = exp_tensor.reshape(request_num, beam_width, -1)[kept].reshape(-1)
+        npu_rows = npu_tensor.cpu().reshape(request_num, beam_width, -1)[kept].reshape(-1)
+        torch.testing.assert_close(npu_rows, exp_rows, rtol=0, atol=1e-5)
+
+    scores = actual[2].cpu().reshape(request_num, beam_width)
+    assert torch.isneginf(scores[1]).all()
+    assert not scores.isnan().any()
+
+
+@pytest.mark.l2
+def test_beam_search_group_npu_exact_ties_keep_parent_grouping() -> None:
+    """Equal scores must not break the parent grouping the KV reorder needs.
+
+    The vendor kernel breaks exact ties in its own order (it does not follow
+    the reference's lower-flat-index rule), so only the grouping contract and
+    candidate validity are asserted.
+    """
+    request_num, beam_width, current_step = 2, 128, 2
+    inputs = list(_build_inputs(request_num, beam_width, current_step))
+    inputs[0].zero_()
+    inputs[2].zero_()
+
+    actual = custom_ops.beam_search_group(
+        *(tensor.to(DEVICE) for tensor in inputs), current_step, beam_width
+    )
+    torch.npu.synchronize()
+    _assert_parent_grouping_contract(tuple(inputs), actual, request_num, beam_width, current_step)
+    assert torch.equal(actual[2].cpu(), torch.zeros(request_num, beam_width))
+    assert torch.all(
+        actual[3].cpu()[:, -1] == torch.arange(1, request_num + 1, dtype=torch.int32) * beam_width
+    )
+
+
 def test_beam_search_group_npu_output_contract() -> None:
     """Output dtypes/devices follow the xllm contract."""
     request_num, beam_width, top_k, current_step = 2, 8, 8, 1

@@ -9,6 +9,7 @@ from vllm.logger import init_logger
 
 from vllm_gr.ops.sliced_logits import (
     compute_sliced_logits,
+    get_vocab_slice,
 )
 
 logger = init_logger(__name__)
@@ -46,7 +47,7 @@ def apply_sliced_logits_patch() -> bool:
         original_get_logits = LogitsProcessor._get_logits
 
         def patched_get_logits(self, hidden_states, lm_head, embedding_bias, skip_gather=False):
-            window = getattr(self, "_gr_vocab_slice", None)
+            window = get_vocab_slice(self)
             if window is None:
                 return original_get_logits(
                     self, hidden_states, lm_head, embedding_bias, skip_gather

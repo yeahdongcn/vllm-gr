@@ -16,7 +16,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-import yaml
 
 from tests.helpers.paths import REPO_ROOT
 from tools.ci import resolve_runtime as runtime
@@ -360,38 +359,6 @@ class TestRuntimeResolution(unittest.TestCase):
         self.assertEqual(runtime.resolve(self.repo, "cuda")["expected"]["vllm"], "0.29.0")
         with self.assertRaisesRegex(ValueError, "_SUPPORTED_TRITON_ASCEND_VERSION"):
             runtime.resolve(self.repo, "npu")
-
-
-class TestRuntimeWorkflow(unittest.TestCase):
-    def test_every_runtime_job_resolves_before_cache_and_verifies_before_execution(self) -> None:
-        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
-        for name in ("pre-commit", "decode-benchmark"):
-            with self.subTest(job=name):
-                steps = workflow["jobs"][name]["steps"]
-                resolve = next(i for i, step in enumerate(steps) if step.get("id") == "runtime")
-                cache = next(i for i, step in enumerate(steps) if step.get("id") == "cache-venv")
-                verify = next(
-                    i
-                    for i, step in enumerate(steps)
-                    if step.get("name") == "Verify installed runtime identity"
-                )
-                cleanup = next(
-                    i for i, step in enumerate(steps) if step.get("id") == "cuda-mapping"
-                )
-                self.assertLess(resolve, cache)
-                self.assertLess(cache, verify)
-                self.assertLess(verify, cleanup)
-                self.assertEqual(
-                    steps[cache]["with"]["key"], "${{ steps.runtime.outputs.cache-key }}"
-                )
-                self.assertIn("BENCHMARK_DEVICE", steps[resolve]["env"]["RUNTIME_DEVICE"])
-        base = next(
-            step
-            for step in workflow["jobs"]["pre-commit"]["steps"]
-            if step.get("name") == "Install CUDA base environment"
-        )
-        self.assertIn("== 'cuda'", base["if"])
-        self.assertIn('"$CI_VLLM_REQUIREMENT"', base["run"])
 
 
 if __name__ == "__main__":

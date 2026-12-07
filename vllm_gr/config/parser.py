@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, MutableMapping
 from copy import deepcopy
-from dataclasses import fields
+from dataclasses import asdict, fields
 from enum import Enum
 from functools import cache
 from pathlib import Path
@@ -22,6 +22,7 @@ from vllm_gr.config.models import (
     ConstraintTableSpec,
     DeploymentOptions,
     GRConfig,
+    UserKVConfig,
 )
 from vllm_gr.config.schema import config_fields
 from vllm_gr.config.validation import validate_constraint_mode
@@ -117,7 +118,7 @@ def _read_settings(path: Path, parents: tuple[Path, ...]) -> dict:
 
 
 GR_CONFIG_KEY: Final = "vllm_gr"
-BACKEND_TRANSPORT_KEYS: Final = frozenset({"vllm_gr_backend_plan", "vllm_gr_backend_options"})
+BACKEND_TRANSPORT_KEYS: Final = frozenset({"vllm_gr_limits"})
 GRConfigInput: TypeAlias = str | Path
 CAPACITY_FIELDS = ("beam_max_width", "beam_candidate_width")
 CONFIG_ATTRIBUTES = {
@@ -225,6 +226,8 @@ def _decode_gr_config(
 
 
 def _primitive(value: object) -> object:
+    if isinstance(value, UserKVConfig):
+        return asdict(value)
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, tuple):

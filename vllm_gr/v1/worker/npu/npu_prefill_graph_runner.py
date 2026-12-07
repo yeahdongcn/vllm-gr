@@ -140,10 +140,21 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             self.buckets,
         )
 
+    def _record_replay(self, bucket: int | tuple[int, int], num_reqs: int) -> int:
+        count = self._replays_by_bucket.get(bucket, 0) + 1
+        self._replays_by_bucket[bucket] = count
+        # The public V1 stats use the actual batch size, even when different
+        # batches share one TND capture bucket.
+        dispatches = getattr(self.model_runner, "_gr_prefill_graph_dispatches", None)
+        if dispatches is None:
+            dispatches = self.model_runner._gr_prefill_graph_dispatches = {}
+        key = f"replay:{num_reqs}"
+        dispatches[key] = dispatches.get(key, 0) + 1
+        return count
+
     def log_replay(self, bucket: int, num_reqs: int, total_tokens: int) -> None:
         """Logs on the first replay of each bucket, then every 100 replays."""
-        self._replays_by_bucket[bucket] = self._replays_by_bucket.get(bucket, 0) + 1
-        count = self._replays_by_bucket[bucket]
+        count = self._record_replay(bucket, num_reqs)
         if bucket not in self._logged_first_replay:
             self._logged_first_replay.add(bucket)
             logger.info(
@@ -279,8 +290,8 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             )
 
     def _build_dummy_metadata(self, bucket: int, builder: Any, buf: PrefillBucketBuffers) -> Any:
-        from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-            BeamAttentionMetadata,
+        from vllm_gr.v1.attention.backends.ascend.metadata import (
+            AscendBeamAttentionMetadata,
         )
 
         # Every dummy request needs at least one token: with fewer tokens than
@@ -316,7 +327,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
                 block_table[r, c] = blk
                 blk += 1
 
-        return BeamAttentionMetadata(
+        return AscendBeamAttentionMetadata(
             num_actual_tokens=bucket,
             max_query_len=bucket,
             query_start_loc=qsl_dev,
@@ -435,6 +446,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             buf.captured_graphs[1] = graph
             buf.output_bufs[1] = output
             buf.static_attn_metadatas[1] = meta
+            buf.max_seq_len_bounds[1] = entry.max_kvlen
             self.entries[bucket] = entry
             if self.shared_workspace is None:
                 self.shared_workspace = entry.workspace
@@ -474,6 +486,8 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         positions: torch.Tensor | None,
         slot_mapping: torch.Tensor | None,
         num_scheduled_tokens: list[int] | dict[Any, int],
+        *,
+        expected_kv_tokens: int | None = None,
     ) -> torch.Tensor | None:
         """Populates static buffers, rewrites task-group params, and replays the graph."""
         self.raise_if_failed()
@@ -491,6 +505,9 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
             or not buf.has_captured_graph(1)
             or not 1 <= num_reqs <= SUPPORTED_NUM_REQS[-1]
         ):
+            return None
+        output = buf.output_bufs.get(1)
+        if output is None:
             return None
 
         # Refresh the static buffers with plain on-stream D2D copies from the
@@ -550,6 +567,26 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
 
         # Cached-aware host lists copied from the current metadata (the
         # task-update re-binds them along with the block table).
+        if expected_kv_tokens is not None:
+            query = getattr(meta, "query_start_loc_cpu", None)
+            lengths = getattr(meta, "seq_lens_cpu", None)
+            block_size = getattr(meta, "block_size", 0)
+            live_table = getattr(meta, "block_table", None)
+            if not block_size or live_table is None or live_table.ndim != 2:
+                return None
+            pages = (expected_kv_tokens + block_size - 1) // block_size
+            if (
+                num_reqs != 1
+                or getattr(meta, "num_reqs", None) != 1
+                or total_actual != bucket
+                or expected_kv_tokens > entry.max_kvlen
+                or query is None
+                or list(query[:2]) != [0, bucket]
+                or lengths is None
+                or list(lengths[:1]) != [expected_kv_tokens]
+                or live_table.shape[1] < pages
+            ):
+                return None
         qlen_list, kvlen_list = build_update_lists_from_metadata(meta, token_counts, bucket)
 
         # Refresh the static block table (baked pointer) from the live
@@ -559,10 +596,15 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         # reading it, so the copy is ordered before the replay's reads.
         live_bt = meta.block_table
         bt_buf = buf.block_table_buf
-        if bt_buf is None or live_bt.shape[1] > bt_buf.shape[1]:
+        if (
+            bt_buf is None
+            or live_bt.ndim != 2
+            or not len(kvlen_list) <= live_bt.shape[0] <= bt_buf.shape[0]
+            or live_bt.shape[1] > bt_buf.shape[1]
+        ):
             logger.warning(
-                "NPU prefill graph replay: block table shape %s exceeds the "
-                "staged buffer; falling back to eager prefill.",
+                "NPU prefill graph replay: block table shape %s is incompatible "
+                "with the batch or staged buffer; falling back to eager prefill.",
                 tuple(live_bt.shape),
             )
             return None
@@ -606,7 +648,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
 
         graph = buf.captured_graphs[1]
         graph.replay()
-        return buf.output_bufs[1]
+        return output
 
     def match_bsnd_bucket(self, num_reqs: int, max_len: int) -> tuple[int, int] | None:
         # Choose the smallest successfully captured fitting shape, not env order.
@@ -633,8 +675,8 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         qsl_cpu = [0, P, 2P, ...]; prefill_fia_layout="BSND"; slot_mapping
         uses the arange capture buffer (replay rewrites it per batch).
         """
-        from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-            BeamAttentionMetadata,
+        from vllm_gr.v1.attention.backends.ascend.metadata import (
+            AscendBeamAttentionMetadata,
         )
 
         P = T // B
@@ -642,7 +684,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
         qsl_cpu = [i * P for i in range(B + 1)]
         qsl_dev = torch.tensor(qsl_cpu, dtype=torch.int32, device=self.device)
         seq_lens_dev = torch.tensor(req_lens, dtype=torch.int32, device=self.device)
-        return BeamAttentionMetadata(
+        return AscendBeamAttentionMetadata(
             num_actual_tokens=T,
             max_query_len=P,
             query_start_loc=qsl_dev,
@@ -873,8 +915,7 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
     def log_replay_bsnd(self, T: int, B: int, total_tokens: int) -> None:
         """BSND replay logging (first + every 100)."""
         key = (T, B)
-        self._replays_by_bucket.setdefault(key, 0)
-        self._replays_by_bucket[key] += 1
+        count = self._record_replay(key, B)
         if key not in self._logged_first_replay:
             self._logged_first_replay.add(key)
             logger.info(
@@ -883,12 +924,12 @@ class NPUPrefillGraphRunner(BasePrefillGraphRunner):
                 B,
                 total_tokens,
             )
-        elif self._replays_by_bucket[key] % 100 == 0:
+        elif count % 100 == 0:
             logger.info(
                 "BSND prefill graph replay: (T=%d,B=%d) reached %d replays.",
                 T,
                 B,
-                self._replays_by_bucket[key],
+                count,
             )
 
 

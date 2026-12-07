@@ -11,9 +11,11 @@ from typing import Any
 
 import torch
 
-from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-    BeamAttentionMetadataBuilder,
+from vllm_gr.v1.attention.backends.ascend.metadata import (
+    AscendBeamAttentionMetadataBuilder,
 )
+from vllm_gr.v1.attention.backends.cuda.context import CudaBeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.metadata import CudaBeamAttentionMetadataBuilder
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 from vllm_gr.v1.beam.attention_context import BeamAttentionContext
 from vllm_gr.v1.beam.session import BeamSearchSession
@@ -67,6 +69,8 @@ def prepare_inputs(
     device: torch.device | str = "cuda",
     soft_cap: float | None = None,
     fa_version: int = 0,
+    *,
+    context_cls: type[BeamAttentionContext] = CudaBeamAttentionContext,
 ) -> BeamAttnInputs:
     if q_seq_len != 1 or not 0 < suffix_kv_len <= kv_seq_len:
         raise ValueError("Incremental attention requires q_seq_len=1 and valid suffix KV length")
@@ -85,7 +89,7 @@ def prepare_inputs(
 
     # The same request-major [1, B*W, H, S, D] view that batch attention consumes.
     # Independent dense suffix tensors remain outside the pool for the oracle.
-    context = BeamAttentionContext(
+    context = context_cls(
         max_batch=1,
         max_beams=rows,
         num_kv_heads=num_kv_heads,
@@ -100,7 +104,9 @@ def prepare_inputs(
     session.begin_session(rows, prefix_len)
     session._state.decode_step = suffix_kv_len - 1
     context.decode_step_buf.fill_(suffix_kv_len - 1)
-    context.decode_step_1based_buf.fill_(suffix_kv_len)
+    decode_step_1based_buf = getattr(context, "decode_step_1based_buf", None)
+    if decode_step_1based_buf is not None:
+        decode_step_1based_buf.fill_(suffix_kv_len)
     pool = session.pools[0]
     for dst, src in ((pool.unshared_key, suffix_key), (pool.unshared_value, suffix_value)):
         dst[0].copy_(src.reshape(rows, suffix_kv_len, num_kv_heads, head_size).transpose(1, 2))
@@ -187,21 +193,26 @@ def build_beam_attn_metadata(
         {"beam_data": beam_data, "req_ids": req_ids, "beam_session": inputs.session}
     )
     try:
-        builder = BeamAttentionMetadataBuilder.__new__(BeamAttentionMetadataBuilder)
+        builder_cls = (
+            CudaBeamAttentionMetadataBuilder
+            if torch.device(device).type == "cuda"
+            else AscendBeamAttentionMetadataBuilder
+        )
+        builder = object.__new__(builder_cls)
         builder.vllm_config = SimpleNamespace(speculative_config=None)
         builder.device = torch.device(device)
         builder.block_size = inputs.block_size
-        builder.aot_schedule = False
-        builder.aot_sliding_window = None
-        builder.use_full_cuda_graph = False
-        builder.max_cudagraph_size = None
-        builder.max_num_splits = 0
+        if isinstance(builder, CudaBeamAttentionMetadataBuilder):
+            builder.aot_schedule = False
+            builder.aot_sliding_window = None
+            builder.use_full_cuda_graph = False
+            builder.max_cudagraph_size = None
+            builder.max_num_splits = 0
+        if isinstance(builder, AscendBeamAttentionMetadataBuilder):
+            builder.npu_causal_atten_mask = npu_causal_atten_mask
         builder.num_heads_q = inputs.query.shape[1]
         builder.num_kv_heads = inputs.num_kv_heads
-        builder._is_cuda = builder.device.type == "cuda"
-        builder._is_npu = builder.device.type == "npu"
         builder._fixed_buffers = False
-        builder.npu_causal_atten_mask = npu_causal_atten_mask
         return builder.build(0, MockCommonAttentionMetadata(inputs, device))
     finally:
         BEAM_DATA_VAR.reset(token)
@@ -210,7 +221,7 @@ def build_beam_attn_metadata(
 def run_cascade_beam_attention(
     inputs: BeamAttnInputs,
     device: torch.device | str,
-    vllm_flash_attn_version: int,
+    vllm_flash_attn_version: int | None = None,
     logits_soft_cap: float | None = None,
     npu_causal_atten_mask: torch.Tensor | None = None,
     *,
@@ -233,7 +244,11 @@ def run_cascade_beam_attention(
         sliding_window_size=(-1, -1),
         scale=inputs.scale,
         logits_soft_cap=logits_soft_cap or 0.0,
-        vllm_flash_attn_version=vllm_flash_attn_version,
+        **(
+            {}
+            if torch.device(device).type == "npu"
+            else {"vllm_flash_attn_version": vllm_flash_attn_version}
+        ),
         beam_pool=inputs.session.pools[0],
     )
     return output

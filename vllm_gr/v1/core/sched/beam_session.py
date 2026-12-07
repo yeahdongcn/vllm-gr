@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
@@ -21,6 +21,9 @@ from vllm_gr.v1.beam.dispatch import (
     GRRetireMetadata,
     GRStageMetadata,
 )
+
+if TYPE_CHECKING:
+    from vllm_gr.v1.core.user_kv_cache import UserKVSessionState
 
 
 class GRSessionStatus(str, Enum):
@@ -57,6 +60,7 @@ class GRSessionState:
     owner_generation: int = 0
     retirement: GRRetireMetadata | None = None
     worker_resources_allocated: bool = False
+    user_kv: UserKVSessionState | None = None
     # EngineCore-private lifecycle state. These fields are excluded from the
     # constructor and never cross the Scheduler/Worker boundary.
     _next_dispatch_id: int = field(default=0, init=False, repr=False)

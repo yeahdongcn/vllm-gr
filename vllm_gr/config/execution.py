@@ -2,9 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
 """Beam startup requirements shared by frontends and workers."""
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 from vllm_gr.config.models import GRConfig
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
+    from vllm_gr.platforms.interface import GRPlatform
 
 
 def require_beam_config(config: object) -> None:
@@ -16,6 +23,12 @@ def validate_gr_execution_config(config: Any) -> None:
     """Reject unsupported Asynchronous scheduling runtimes before native/Worker request allocation."""
     require_beam_config(config)
     validate_gr_execution_runtime(config)
+
+
+def validate_user_kv_startup(config: VllmConfig, platform: GRPlatform) -> None:
+    """Check static User KV requirements before native Worker startup."""
+    platform.validate_user_kv_startup(config)
+    validate_gr_execution_config(config)
 
 
 def validate_gr_execution_runtime(config: Any) -> None:

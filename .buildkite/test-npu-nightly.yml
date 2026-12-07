@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
+
+steps:
+  - label: "NPU Kernels Test"
+    key: l4-npu-kernels
+    depends_on: upload-npu-nightly-pipeline
+    timeout_in_minutes: 90
+    mirror_hardwares: a2b3_npu_1
+    command: >-
+      pytest
+      --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+      tests/kernels
+
+  - label: "NPU Ops Test"
+    key: l4-npu-ops
+    depends_on: upload-npu-nightly-pipeline
+    timeout_in_minutes: 45
+    mirror_hardwares: a2b3_npu_1
+    command: >-
+      pytest
+      --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+      tests/ops
+
+  - label: "NPU V1 Test"
+    key: l4-npu-v1
+    depends_on: upload-npu-nightly-pipeline
+    timeout_in_minutes: 45
+    mirror_hardwares: a2b3_npu_1
+    command: >-
+      pytest
+      --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+      tests/v1
+
+  - group: "NPU E2E Test"
+    key: l4-npu-e2e
+    steps:
+      - label: "NPU Dynamic Beam Test"
+        key: l4-npu-dynamic-beam
+        depends_on: upload-npu-nightly-pipeline
+        timeout_in_minutes: 25
+        mirror_hardwares: a2b3_npu_1
+        command: >-
+          mkdir -p results &&
+          pytest
+          --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+          --basetemp=results/npu-dynamic-beam
+          tests/e2e/test_dynamic_beam_npu.py
+        artifact_paths: "results/npu-dynamic-beam/**/*.json"
+
+      - label: "OneRec V1 NPU Graph Shape Test"
+        key: l4-npu-onerec-v1-graph-shape
+        depends_on: upload-npu-nightly-pipeline
+        timeout_in_minutes: 25
+        mirror_hardwares: a2b3_npu_1
+        command: >-
+          mkdir -p results &&
+          pytest
+          --run-slow --strict-test-levels --durations=10 -sv -m 'l4 and npu_test'
+          --basetemp=results/onerec-v1-npu-graph-shape
+          tests/e2e/test_onerec_public_api_npu.py
+        artifact_paths: "results/onerec-v1-npu-graph-shape/**/*.json"
+
+      - label: "OneRec Video-100 Perf and Acc Test"
+        key: l4-npu-system-tests
+        depends_on: upload-npu-nightly-pipeline
+        timeout_in_minutes: 60
+        mirror_hardwares: a2b3_npu_1
+        artifact_paths:
+          - generated_data/benchmark_v1/onerec-results.*/**/*.json
+        command: >-
+          python -m pytest -sv --run-slow --strict-test-levels
+          -m 'l4 and npu_test' tests/e2e/test_onerec_video_benchmark.py

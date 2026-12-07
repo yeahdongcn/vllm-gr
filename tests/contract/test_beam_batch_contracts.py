@@ -18,6 +18,7 @@ import vllm_gr.v1.beam as beam_package
 import vllm_gr.v1.beam.batch_contracts as contracts
 from vllm_gr.config import MAX_BEAM_WIDTH, MAX_CANDIDATE_WIDTH
 from vllm_gr.sampling_params import BeamSearchParams
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG, UserKVRef, history_token_digest
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     BeamBatchFailure,
@@ -647,9 +648,14 @@ def test_failure_item_index_is_context_checked(
 
 def test_production_codec_round_trips_request_and_terminal_result() -> None:
     request = _request()
+    sampling = request.items[0].request.sampling_params
+    assert sampling is not None
+    ref = UserKVRef("user", "v1", 1, history_token_digest([1]), "populate")
+    sampling.extra_args = {USER_KV_EXTRA_ARG: ref.to_wire()}
     result = _success(request)
     frames = MsgpackEncoder().encode(request)
     decoded = build_engine_core_decoders(None).submit_gr_session.decode(frames)
+    assert decoded.items[0].request.sampling_params.extra_args == sampling.extra_args
     encoder = MsgpackEncoder()
     assert [bytes(frame) for frame in encoder.encode(decoded)] == [
         bytes(frame) for frame in encoder.encode(request)
@@ -672,7 +678,9 @@ def test_per_parent_widths_preserve_existing_candidate_width_wire_position() -> 
     assert raw[10] == [4, 2, 1]
     assert msgspec.msgpack.decode(encoded, type=BeamBatchParams) == params
 
-    previous = msgspec.msgpack.decode(msgspec.msgpack.encode(raw[:10]), type=BeamBatchParams)
+    previous: BeamBatchParams = msgspec.msgpack.decode(
+        msgspec.msgpack.encode(raw[:10]), type=BeamBatchParams
+    )
     assert previous.candidate_width == 4
     assert previous.per_parent_beam_widths is None
 

@@ -72,8 +72,8 @@ def test_prefill_restores_member_order_without_reordering_native_state(
 def test_capture_attention_bounds_are_local_to_v2_pure_prefill() -> None:
     from dataclasses import dataclass
 
-    from vllm_gr.v1.attention.backends.beam_attn_metadata import (
-        BeamAttentionMetadataBuilder,
+    from vllm_gr.v1.attention.backends.cuda.metadata import (
+        CudaBeamAttentionMetadataBuilder,
     )
 
     @dataclass
@@ -82,7 +82,7 @@ def test_capture_attention_bounds_are_local_to_v2_pure_prefill() -> None:
         max_query_len: int = 128
         max_seq_len: int = 128
 
-    builder = BeamAttentionMetadataBuilder.__new__(BeamAttentionMetadataBuilder)
+    builder = CudaBeamAttentionMetadataBuilder.__new__(CudaBeamAttentionMetadataBuilder)
     builder._v2_gr_prefill_capture = True
     builder.model_config = SimpleNamespace(max_model_len=2048)
     builder.build = lambda **kw: kw["common_attn_metadata"]

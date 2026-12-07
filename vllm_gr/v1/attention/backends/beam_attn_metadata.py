@@ -5,11 +5,10 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from typing import Any
 
 import torch
-from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.v1.attention.backend import (
@@ -20,7 +19,6 @@ from vllm.v1.attention.backend import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_gr.config import GRConfig
-from vllm_gr.config.models import DEFAULT_DEPLOYMENT
 from vllm_gr.v1.attention.backends.beam_attn_metadata_layout import (
     _build_beam_mappings,
     _build_std_mappings,
@@ -35,22 +33,9 @@ from vllm_gr.v1.attention.backends.beam_attn_metadata_tensors import (
     create_beam_tensors,
     create_std_tensors,
 )
-from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
 from vllm_gr.v1.beam import BEAM_DATA_VAR
 
 logger = init_logger(__name__)
-
-
-def get_scheduler_metadata(*args, **kwargs):
-    from vllm.v1.attention.backends.fa_utils import is_flash_attn_varlen_func_available
-
-    if not is_flash_attn_varlen_func_available():
-        raise RuntimeError("BeamAttentionMetadataBuilder requires FlashAttention scheduler support")
-    from vllm.v1.attention.backends.fa_utils import (
-        get_scheduler_metadata as _get_scheduler_metadata,
-    )
-
-    return _get_scheduler_metadata(*args, **kwargs)
 
 
 @dataclass
@@ -63,7 +48,6 @@ class BeamAttentionMetadata:
     block_table: torch.Tensor
     slot_mapping: torch.Tensor
     causal: bool = True
-    npu_causal_atten_mask: torch.Tensor | None = None
 
     # Standard Requests batch routing
     std_indices: torch.Tensor | None = None
@@ -82,7 +66,6 @@ class BeamAttentionMetadata:
     prefix_seqlens_kv_device: torch.Tensor | None = None
     prefix_max_q_len: int = 0
     prefix_max_seq_len: int = 0
-    prefix_length_bucket: int = 0
     prefix_block_table: torch.Tensor | None = None
     prefix_seqlens_q_cpu: list | None = None
     prefix_cu_seqlens_q_cpu: list | None = None
@@ -107,9 +90,6 @@ class BeamAttentionMetadata:
     num_std_indices: int = 0
     num_prefix_indices: int = 0
 
-    scheduler_metadata: dict | None = None
-    prefix_scheduler_metadata: dict | None = None
-    max_num_splits: int = 0
     block_size: int = 16
     num_heads: int = 0
     num_kv_heads: int = 0
@@ -120,10 +100,6 @@ class BeamAttentionMetadata:
     # fields (query_start_loc, seq_lens, block_table, slot_mapping); all the
     # grouped std_*/prefix_*/suffix_* fields stay None and must not be read.
     is_prefill_graph_exec: bool = False
-    # Only dedicated padded captures use BSND; live/native metadata stays TND.
-    prefill_fia_layout: str = "TND"
-    # Graph-owned scratch, never shared across independent model runners.
-    bsnd_resources: dict = field(default_factory=dict)
     num_reqs: int = 0
     query_start_loc_cpu: list | None = None
     seq_lens_cpu: list | None = None
@@ -140,13 +116,9 @@ class BeamAttentionMetadata:
     beam_layer_idx: int = 0
     beam_pool_slots: list[int] | None = None  # Per-request slot IDs in the Beam partition.
     incremental_suffix_kv_len: int = 0  # decode_step + 1
-    # Host proof that the current NPU batch routes every row in order. Graph
+    # Host proof that the current batch routes every row in order. Graph
     # dispatch must preserve this layout: replay does not re-run Python guards.
-    npu_prefix_rows_are_identity: bool = False
-    prefix_policy: str = DEFAULT_DEPLOYMENT.prefix_policy
-    prefix_min_chain_us: float = DEFAULT_DEPLOYMENT.prefix_min_chain_us
-    prefix_calibrations: dict | None = None
-    explicit_fa_version: int | None = None
+    prefix_rows_are_identity: bool = False
 
 
 def require_beam_decode_session(metadata: BeamAttentionMetadata) -> Any:
@@ -171,125 +143,14 @@ def resolve_beam_pool(metadata: BeamAttentionMetadata, beam_pool: Any = None) ->
     return pools[layer_idx]
 
 
-def build_async(
-    *,
-    layout: dict[str, list[int]],
-    views: dict[str, torch.Tensor],
-    session: Any,
-    mask: torch.Tensor,
-    slots: torch.Tensor,
-    block_size: int,
-    max_model_len: int,
-    num_heads: int,
-    num_kv_heads: int,
-    prefix_policy: str = DEFAULT_DEPLOYMENT.prefix_policy,
-    prefix_min_chain_us: float = DEFAULT_DEPLOYMENT.prefix_min_chain_us,
-    prefix_calibrations: dict | None = None,
-    explicit_fa_version: int | None = None,
-) -> BeamAttentionMetadata:
-    """Build a fresh metadata description over stable device storage each step.
-
-    Native execution uses block-aligned model/pool bounds. A matching
-    measured profile enables bounded prefix-length graph buckets.
-    """
-    if session is None or not session.is_active:
-        raise RuntimeError("Beam decode requires an active beam session and KV pool")
-    rows = len(layout["positions"])
-    batch = len(layout["prefix_lengths"])
-    width = rows // batch
-    blocks = views["blocks"].view(batch, -1)
-    from vllm_gr.v1.attention.backends.beam_prefix_policy import (
-        PrefixShape,
-        available_prefix_versions,
-        device_fingerprint,
-        multi_processor_count,
-        prefix_bucket,
-        resolve_prefix_plan,
-    )
-
-    bucket = 0
-    if not envs.VLLM_BATCH_INVARIANT and prefix_policy != "off":
-        candidate = prefix_bucket(max(layout["prefix_lengths"]), block_size, max_model_len)
-        versions = available_prefix_versions(blocks.device.index)
-        explicit = explicit_fa_version
-        plan = None
-        if versions:
-            plan = resolve_prefix_plan(
-                PrefixShape(
-                    batch=batch,
-                    width=width,
-                    length=candidate,
-                    heads=num_heads,
-                    kv_heads=num_kv_heads,
-                    dim=session.context.pools[0].unshared_key.shape[-1],
-                    dtype=str(session.context.dtype),
-                    block_size=block_size,
-                ),
-                # An explicit choice decides the backend; otherwise the best
-                # supported one (FA3/FA4) keeps its own split-K heuristic and
-                # does not need a length-scoped graph bound.
-                default_version=explicit if explicit is not None else max(versions),
-                fingerprint=device_fingerprint(blocks.device.index),
-                supported_versions=versions,
-                sm_count=multi_processor_count(blocks.device.index),
-                explicit_version=explicit,
-                policy=prefix_policy,
-                min_chain_us=prefix_min_chain_us,
-                calibrations=prefix_calibrations,
-            )
-        if plan is not None and plan.segments > 1:
-            pages = (candidate + block_size - 1) // block_size
-            chunk = max(1, (pages + plan.segments - 1) // plan.segments)
-            if chunk * plan.segments <= blocks.shape[1]:
-                bucket = candidate
-    return BeamAttentionMetadata(
-        num_actual_tokens=rows,
-        prefix_policy=prefix_policy,
-        prefix_min_chain_us=prefix_min_chain_us,
-        explicit_fa_version=explicit_fa_version,
-        prefix_calibrations=prefix_calibrations,
-        num_reqs=batch,
-        max_query_len=width,
-        query_start_loc=views["query"],
-        query_start_loc_cpu=list(layout["query"]),
-        max_seq_len=max_model_len,
-        seq_lens=views["sequence"],
-        seq_lens_cpu=list(layout["sequence"]),
-        block_table=blocks,
-        slot_mapping=slots,
-        is_beam_decode=True,
-        beam_session=session,
-        beam_active_mask=mask,
-        prefix_indices=views["logits"],
-        num_prefix_indices=rows,
-        prefix_cu_seqlens_q_device=views["query"],
-        prefix_seqlens_kv_device=views["prefix_lengths"],
-        prefix_max_q_len=width,
-        prefix_max_seq_len=bucket or ((max_model_len + block_size - 1) // block_size) * block_size,
-        prefix_length_bucket=bucket,
-        prefix_block_table=blocks,
-        prefix_seqlens_q_cpu=[width] * batch,
-        prefix_cu_seqlens_q_cpu=list(layout["query"]),
-        prefix_seqlens_kv_cpu=list(layout["prefix_lengths"]),
-        suffix_cu_seqlens_q_device=views["suffix_query"],
-        suffix_cu_seqlens_k_device=views["suffix_offsets"],
-        suffix_seqlens_kv_device=views["suffix_lengths"],
-        suffix_max_q_len=1,
-        suffix_max_seq_len=session.context.max_decode_steps,
-        suffix_seqlens_q_cpu=[1] * rows,
-        suffix_cu_seqlens_q_cpu=list(layout["suffix_query"]),
-        suffix_seqlens_kv_cpu=list(layout["suffix_lengths"]),
-        suffix_cu_seqlens_kv_cpu=list(layout["suffix_offsets"]),
-        incremental_suffix_kv_len=layout["suffix_lengths"][0],
-        num_heads=num_heads,
-        num_kv_heads=num_kv_heads,
-        block_size=block_size,
-    )
-
-
 class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadata]):
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
     supports_update_block_table: bool = True
+    fixed_buffer_metadata = False
+    device_seqlens = False
+    non_blocking_uploads = False
+    slice_identity_block_rows = False
+    metadata_cls: type[BeamAttentionMetadata] = BeamAttentionMetadata
 
     def __init__(
         self,
@@ -299,63 +160,19 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
         device: torch.device,
     ):
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        device_type = getattr(device, "type", str(device).partition(":")[0])
-        self._is_cuda = device_type == "cuda"
-        self._is_npu = device_type == "npu"
-        # Default: no pre-allocated fixed-address buffers.  Overridden to True
-        # below when CUDA (or, in the future, ACL Graph on NPU) needs them.
-        # Tests / kernel harnesses that skip __init__ keep the default and
-        # allocate device tensors per build() call.
-        self._fixed_buffers = False
         self.model_config = vllm_config.model_config
         self.parallel_config = vllm_config.parallel_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
-
-        self._v2_gr_prefill_capture = (
-            self._is_cuda
-            and envs.VLLM_USE_V2_MODEL_RUNNER
-            and GRConfig.from_vllm_config(vllm_config).beam_worker_decision
-        )
 
         self.num_heads_q = self.model_config.get_num_attention_heads(self.parallel_config)
         self.num_kv_heads = self.model_config.get_num_kv_heads(self.parallel_config)
         self.kv_cache_dtype = kv_cache_spec.dtype
         self.headdim = self.model_config.get_head_size()
         self.block_size = kv_cache_spec.block_size
-        self.max_num_splits = 0
-        self.aot_schedule = False
 
-        self.use_full_cuda_graph = self.compilation_config.cudagraph_mode.has_full_cudagraphs()
-        self.max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
-
-        if self.use_full_cuda_graph and self.aot_schedule:
-            self.scheduler_metadata = torch.zeros(
-                vllm_config.scheduler_config.max_num_seqs + 1,
-                dtype=torch.int32,
-                device=self.device,
-            )
-            if hasattr(vllm_config, "attention_config") and hasattr(
-                vllm_config.attention_config, "flash_attn_max_num_splits_for_cuda_graph"
-            ):
-                self.max_num_splits = (
-                    vllm_config.attention_config.flash_attn_max_num_splits_for_cuda_graph
-                )
-
-        self.aot_sliding_window: tuple[int, int] | None = None
-
-        if self._is_npu:
-            self.npu_causal_atten_mask = (
-                torch.triu(torch.ones(2048, 2048), diagonal=1).to(torch.int8).to(self.device)
-            )
-        else:
-            self.npu_causal_atten_mask = None
-
-        # --- Fixed-address metadata buffers for graph capture compatibility ---
-        # CUDA and NPU pre-allocate maximum-sized buffers so build() can return
-        # address-stable views for graph replay.  Thread the buffers through a
-        # BeamTensorContext instead of reading them individually in build().
-        self._fixed_buffers = self._is_cuda or self._is_npu
+        # Concrete builders opt into address-stable metadata for graph replay.
+        self._fixed_buffers = self.fixed_buffer_metadata
         self._tensor_buffers = BeamTensorBuffers()
         if self._fixed_buffers:
             max_beams = GRConfig.from_vllm_config(vllm_config).beam_max_width
@@ -371,23 +188,14 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
                     max_beams=max_beams,
                 )
 
-    def _update_aot_schedule(self, fast_build: bool):
-        self.aot_schedule = self.aot_schedule and not fast_build
-        if self.aot_sliding_window is None:
-            self.aot_sliding_window = (-1, -1)
+    def _make_metadata(self, **kwargs) -> BeamAttentionMetadata:
+        return self.metadata_cls(**kwargs)
 
-    def _get_max_num_splits(self, num_actual_tokens: int) -> int:
-        max_num_splits = 0
-        if (
-            self.use_full_cuda_graph
-            and self.max_cudagraph_size is not None
-            and num_actual_tokens <= self.max_cudagraph_size
-        ):
-            max_num_splits = self.max_num_splits
-
-        if self._is_cuda and envs.VLLM_BATCH_INVARIANT:
-            max_num_splits = 1
-        return max_num_splits
+    def _finalize_metadata(
+        self, metadata: BeamAttentionMetadata, geom_key
+    ) -> BeamAttentionMetadata:
+        """Let the implementation attach execution-specific state to shared geometry."""
+        return metadata
 
     def _geometry_cache(self) -> dict:
         cache = getattr(self, "_geom_cache", None)
@@ -397,22 +205,15 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
         return cache
 
     def _tensor_context(self) -> BeamTensorContext:
-        cache_config = getattr(self, "cache_config", None)
         return BeamTensorContext(
             device=getattr(self, "device", torch.device("cpu")),
             block_size=self.block_size,
             fixed_buffers=getattr(self, "_fixed_buffers", False),
-            is_cuda=getattr(self, "_is_cuda", False),
-            is_npu=getattr(self, "_is_npu", False),
+            device_seqlens=self.device_seqlens,
+            non_blocking_uploads=self.non_blocking_uploads,
+            slice_identity_block_rows=self.slice_identity_block_rows,
             cache=self._geometry_cache(),
             buffers=(getattr(self, "_tensor_buffers", None) or BeamTensorBuffers()),
-            num_heads_q=getattr(self, "num_heads_q", 0),
-            num_kv_heads=getattr(self, "num_kv_heads", 0),
-            headdim=getattr(self, "headdim", 0),
-            kv_cache_dtype=getattr(self, "kv_cache_dtype", torch.float16),
-            aot_schedule=getattr(self, "aot_schedule", False),
-            aot_sliding_window=getattr(self, "aot_sliding_window", None),
-            cache_dtype=getattr(cache_config, "cache_dtype", "auto"),
         )
 
     def build(
@@ -421,8 +222,6 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> BeamAttentionMetadata:
-        self._update_aot_schedule(fast_build)
-        max_num_splits = self._get_max_num_splits(common_attn_metadata.num_actual_tokens)
         device = self.device
         block_size = self.block_size
         num_reqs = common_attn_metadata.num_reqs
@@ -582,7 +381,7 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
                     "(%d actual tokens). Skipping grouped beam metadata build.",
                     common_attn_metadata.num_actual_tokens,
                 )
-                return BeamAttentionMetadata(
+                meta = self._make_metadata(
                     num_actual_tokens=common_attn_metadata.num_actual_tokens,
                     max_query_len=common_attn_metadata.max_query_len,
                     query_start_loc=common_attn_metadata.query_start_loc,
@@ -591,7 +390,6 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
                     block_table=common_attn_metadata.block_table_tensor,
                     slot_mapping=common_attn_metadata.slot_mapping,
                     causal=True,
-                    npu_causal_atten_mask=self.npu_causal_atten_mask,
                     is_prefill_graph_exec=True,
                     num_reqs=common_attn_metadata.num_reqs,
                     num_heads=self.num_heads_q,
@@ -600,6 +398,7 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
                     query_start_loc_cpu=q_starts,
                     seq_lens_cpu=seq_lens_cpu_list,
                 )
+                return self._finalize_metadata(meta, None)
 
             (
                 std_indices,
@@ -689,7 +488,6 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             suffix_cu_seqlens_q_device,
             suffix_cu_seqlens_k_device,
             suffix_max_q_len,
-            prefix_scheduler_metadata,
         ) = create_beam_tensors(
             tensor_context,
             common_attn_metadata,
@@ -704,14 +502,12 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             prefix_req_idxs_cpu,
             max_prefix_blocks_count,
             device,
-            max_num_splits,
             geom_key=geom_key,
             decode_step=decode_step,
             prefix_indices_contiguous=prefix_indices_contiguous,
             prefix_max_q_len=prefix_max_q_len,
             suffix_max_q_len=suffix_max_q_len,
             suffix_max_seq_len=suffix_max_seq_len,
-            scheduler=get_scheduler_metadata,
         )
 
         # Determine incremental decode metadata
@@ -722,9 +518,8 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
 
         # Use the current CPU routing, including geometry-hit q_start updates.
         # Counts or contiguity alone do not prove a zero-based identity range.
-        npu_prefix_rows_are_identity = (
-            getattr(self, "_is_npu", False)
-            and is_incremental
+        prefix_rows_are_identity = (
+            is_incremental
             and not std_indices
             and len(prefix_indices) > 0
             and len(prefix_indices) == common_attn_metadata.num_actual_tokens
@@ -732,12 +527,7 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             and all(index == row for row, index in enumerate(prefix_indices))
         )
 
-        deployment = GRConfig.from_vllm_config(self.vllm_config).deployment
-        meta = BeamAttentionMetadata(
-            explicit_fa_version=configured_fa_version(self.vllm_config),
-            prefix_policy=deployment.prefix_policy,
-            prefix_min_chain_us=deployment.prefix_min_chain_us,
-            prefix_calibrations=getattr(self.vllm_config, "_gr_prefix_calibrations", None),
+        meta = self._make_metadata(
             num_actual_tokens=common_attn_metadata.num_actual_tokens,
             max_query_len=common_attn_metadata.max_query_len,
             query_start_loc=common_attn_metadata.query_start_loc,
@@ -746,7 +536,6 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             block_table=common_attn_metadata.block_table_tensor,
             slot_mapping=common_attn_metadata.slot_mapping,
             causal=common_attn_metadata.causal,
-            npu_causal_atten_mask=getattr(self, "npu_causal_atten_mask", None),
             std_indices=std_indices_tensor,
             std_cu_seqlens_q_device=std_cu_seqlens_q_device,
             std_seqlens_kv_device=std_seqlens_kv_device,
@@ -768,7 +557,6 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             prefix_seqlens_q_cpu=prefix_seqlens_q_cpu,
             prefix_cu_seqlens_q_cpu=prefix_cu_seqlens_q_cpu,
             prefix_seqlens_kv_cpu=prefix_seqlens_kv_cpu,
-            prefix_scheduler_metadata=prefix_scheduler_metadata,
             suffix_cu_seqlens_q_device=suffix_cu_seqlens_q_device,
             suffix_cu_seqlens_k_device=suffix_cu_seqlens_k_device,
             suffix_seqlens_kv_device=suffix_seqlens_kv_device,
@@ -780,18 +568,17 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
             suffix_cu_seqlens_kv_cpu=suffix_cu_seqlens_kv_cpu,
             num_std_indices=len(std_indices) if std_indices else 0,
             num_prefix_indices=len(prefix_indices) if prefix_indices else 0,
-            max_num_splits=max_num_splits,
             block_size=block_size,
             num_heads=self.num_heads_q,
             num_kv_heads=self.num_kv_heads,
             # Incremental decode fields
             is_beam_decode=is_incremental,
-            npu_prefix_rows_are_identity=npu_prefix_rows_are_identity,
+            prefix_rows_are_identity=prefix_rows_are_identity,
             beam_session=beam_session,
             beam_pool_slots=beam_pool_slots,
             incremental_suffix_kv_len=incremental_suffix_kv_len,
         )
-        return meta
+        return self._finalize_metadata(meta, geom_key)
 
     def build_for_cudagraph_capture(
         self,
@@ -806,21 +593,6 @@ class BeamAttentionMetadataBuilder(AttentionMetadataBuilder[BeamAttentionMetadat
         During replay, buffer contents are refreshed via fill_()/copy_()
         in patched_execute_model before the graph is replayed.
         """
-        beam_info = BEAM_DATA_VAR.get()
-        beam_data = beam_info.get("beam_data", {}) if beam_info else {}
-        if getattr(self, "_v2_gr_prefill_capture", False) and not any(
-            row and row.get("is_beam_decode", False) for row in beam_data.values()
-        ):
-            # Native dummy requests split T nearly evenly. Real Prefills can
-            # put nearly all T tokens in one member and can reuse long cached
-            # prefixes. Set bounds before build creates dependent metadata.
-            common_attn_metadata = replace(
-                common_attn_metadata,
-                max_query_len=min(
-                    common_attn_metadata.num_actual_tokens, self.model_config.max_model_len
-                ),
-                max_seq_len=self.model_config.max_model_len,
-            )
         return self.build(
             common_prefix_len=0,
             common_attn_metadata=common_attn_metadata,

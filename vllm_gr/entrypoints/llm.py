@@ -4,7 +4,7 @@
 """Offline vLLM entry point with persistent GR Beam Search V1 execution."""
 
 import gc
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Union, cast, overload
 
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
     from vllm_gr.entrypoints.beam_search.protocol import BeamSearchFrontend
     from vllm_gr.outputs import CompactBeamSearchOutput
+    from vllm_gr.user_kv import UserKVRef
 
 logger = init_logger("vllm_gr.entrypoints.gr")
 
@@ -147,6 +148,7 @@ class GRLLM(LLM):
         trie_ids: list[int] | tuple[int, ...] | None = None,
         *,
         output_mode: Literal["full"] = "full",
+        user_kv_refs: Sequence["UserKVRef | None"] | None = None,
     ) -> list["BeamSearchOutput"]: ...
 
     @overload
@@ -160,6 +162,7 @@ class GRLLM(LLM):
         trie_ids: list[int] | tuple[int, ...] | None = None,
         *,
         output_mode: Literal["compact"],
+        user_kv_refs: Sequence["UserKVRef | None"] | None = None,
     ) -> list["CompactBeamSearchOutput"]: ...
 
     def beam_search(
@@ -172,6 +175,7 @@ class GRLLM(LLM):
         trie_ids: list[int] | tuple[int, ...] | None = None,
         *,
         output_mode: Literal["full", "compact"] = "full",
+        user_kv_refs: Sequence["UserKVRef | None"] | None = None,
     ) -> list["BeamSearchOutput"] | list["CompactBeamSearchOutput"]:
         """Run persistent Beam Search, keeping upstream ``full`` output by default.
 
@@ -182,6 +186,9 @@ class GRLLM(LLM):
         prompt stored once per request. It never constructs full prompt-plus-tail
         tokens or text; callers decode the tail if needed. Search, ranking and
         configured begin/end/stop boundaries are identical.
+
+        With opt-in Ascend user-history residency, each entry in
+        user_kv_refs belongs to the prompt at that index.
         """
         from vllm_gr.config.execution import require_beam_config
 
@@ -197,6 +204,7 @@ class GRLLM(LLM):
             concurrency_limit=concurrency_limit,
             output_mode=output_mode,
             trie_ids=trie_ids,
+            user_kv_refs=user_kv_refs,
         )
         return cast(
             list["BeamSearchOutput"] | list["CompactBeamSearchOutput"],

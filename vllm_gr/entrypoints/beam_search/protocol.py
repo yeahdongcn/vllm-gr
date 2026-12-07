@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
+from vllm_gr.user_kv import UserKVRef
 from vllm_gr.v1.beam.batch_contracts import BeamBatchRequest, BeamBatchResult
 
 
@@ -26,10 +28,13 @@ class OfflineBeamSearchRequest:
     concurrency_limit: int | None = None
     output_mode: Literal["full", "compact"] = "compact"
     trie_ids: list[int] | tuple[int, ...] | None = None
+    user_kv_refs: Sequence[UserKVRef | None] | None = None
 
     def __post_init__(self) -> None:
         if self.output_mode not in ("full", "compact"):
             raise ValueError("output_mode must be full or compact")
+        if self.user_kv_refs is not None:
+            object.__setattr__(self, "user_kv_refs", tuple(self.user_kv_refs))
 
 
 @dataclass(frozen=True, slots=True)

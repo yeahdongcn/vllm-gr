@@ -26,20 +26,40 @@ UPSTREAM_PROCESS_INPUT_SOCKETS = None
 
 
 def make_patched_engine_init(original):
-    """Publish the loaded table's immutable capacity before accepting requests."""
+    """Validate User KV startup and publish runtime state before accepting requests."""
     if getattr(original, "_gr_trie_capacity_patch", False):
         return original
 
     @wraps(original)
     def initialize(self, *args, **kwargs):
-        original(self, *args, **kwargs)
         from vllm_gr.config import GRConfig
+
+        # Direct EngineCore callers can pass a config without going through EngineArgs.
+        runtime = args[0] if args else kwargs.get("vllm_config")
+        if runtime is not None and GRConfig.from_vllm_config(runtime).user_kv.enabled:
+            from vllm_gr.config.execution import validate_user_kv_startup
+            from vllm_gr.platforms import get_current_gr_platform
+
+            validate_user_kv_startup(runtime, get_current_gr_platform(required=False))
+
+        original(self, *args, **kwargs)
         from vllm_gr.v1.engine.core import loaded_constraint_trie_count
         from vllm_gr.v1.engine.worker_readiness import verify_engine_backend_readiness
 
         verify_engine_backend_readiness(self)
 
         config = GRConfig.from_vllm_config(self.vllm_config)
+        if config.user_kv.enabled:
+            from vllm_gr.v1.engine.user_kv_init import init_user_kv_cache
+
+            try:
+                init_user_kv_cache(self, config)
+            except Exception:
+                try:
+                    self.model_executor.shutdown()
+                except Exception:
+                    logger.exception("Failed to shut down executor after user KV readiness failure")
+                raise
         if config.beam_max_width is None:
             return
         counts = self.model_executor.collective_rpc(loaded_constraint_trie_count)
@@ -215,12 +235,10 @@ def apply_engine_core_child_patches() -> None:
     interpreter. Each capability has its own idempotent applicator so a
     partially initialized process can be checked and repaired explicitly.
     """
-    from vllm_gr.v1.worker.model_runner_patch import apply_worker_patches
 
     apply_engine_core_request_patches()
     apply_kv_hash_memo_patch()
     apply_scheduler_patch()
-    apply_worker_patches()
 
 
 # Re-entry guard to detect recursive calls

@@ -25,7 +25,6 @@ The offline library, HTTP and gRPC accept Beam requests.
 | --- | --- |
 | `GRLLM.beam_search()` | One logical Beam batch. |
 | HTTP `POST /v1/completions` with `use_beam_search` | One Beam batch for an eligible non-streaming prompt list when its count is in `gr.beam_batch_sizes` and capacity and request checks pass. The fallback opens independent Beam sessions for each prompt. |
-| HTTP `POST /v1/chat/completions` with `use_beam_search` | One conversation per request, submitted as a single-prompt Beam session. |
 | gRPC `VllmEngine.GenerateBatch` | One logical Beam batch. |
 
 A batch may contain several prompts. Each prompt keeps its own candidate
@@ -79,15 +78,46 @@ are legal. The [Beam state design](module/beam_state.md) explains how the CUDA
 worker preserves candidate ancestry across reordering. The
 [update design](feature/weight_update.md) covers the separate management path.
 
+## Configuration lifecycle
+
+The [configuration guide](../configuration/README.md) owns user-facing YAML,
+overrides, and defaults. GR serve and `GRLLM` resolve startup settings on the
+driver and pass a JSON-compatible snapshot in `additional_config["vllm_gr"]`
+through native EngineArgs. The `create_engine_config` hook finalizes platform
+settings, selects the native `worker_cls` unless explicitly specified, and
+publishes portable admission limits in `vllm_gr_limits`. Workers consume the
+published snapshot rather than reloading user configuration. EngineCore checks
+actual Worker readiness before serving. Management listener settings are owned
+by the gRPC frontend and excluded from the worker snapshot.
+
+Step width lists determine runtime capacities when present. A Python
+`GRConfig` can also specify pool and candidate capacities without request
+defaults: the snapshot carries `gr.beam_max_width` and
+`gr.beam_candidate_width` while preserving the absence of a step schedule.
+Conflicting capacities and schedules are rejected at construction.
+
+An unspecified constraint setting omits both constraint keys from the
+snapshot; explicit `constraint_mode: none` selects unconstrained generation.
+The driver resolves `backend: auto` before publishing table configuration.
+On CUDA, workers derive the vocabulary projection window from the loaded
+table's token IDs. Per-parent candidate counts come from `gr.candidate_width`.
+
 <a id="where-cuda-and-ascend-diverge"></a>
 
 ## Platform execution
 
 Both backends use the same Beam batch and result contracts. At startup, each
-process activates the provider for the current vLLM device type. The provider
-checks the runtime and applies platform-specific patches. The worker and
-attention dispatchers then select the runner and attention implementation for
-the device.
+process reads vLLM's `current_platform`. One matching installed GR plugin takes
+precedence on every device. With no matching plugin, GR requires a unique
+built-in match. GR caches an independent `current_gr_platform`. Platform methods
+finalize configuration and select a Worker through native `worker_cls`. The GR
+Worker installs the selected platform in its process for native attention
+selection; non-worker processes retain the vendor platform. Concrete
+Worker/Runner subclasses reuse native services and shared Beam algorithms.
+Model loading initializes
+runner-owned attention and constraints. EngineCore checks actual initialized
+Worker reports before accepting requests; no separate backend plan or adapter
+binding is required.
 
 - **CUDA** workers manage device Beam state and can replay captured Prefill
   and Decode work. The [CUDA Prefill design](feature/cuda_prefill_graph.md)
@@ -98,6 +128,6 @@ the device.
   The [Ascend Decode design](feature/npu_decode_execution.md) describes the
   fused and cascade paths and their fallback conditions.
 
-See the [platform backend contract](module/platform_backend.md) for provider
-ownership and [feature compatibility](../user_guide/feature_compatibility.md)
+See the [platform backend contract](module/platform_backend.md) for platform
+selection and binding and [feature compatibility](../user_guide/feature_compatibility.md)
 for the supported combinations.

@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from vllm.logger import init_logger
 
 from vllm_gr.config.execution import validate_gr_execution_config
+from vllm_gr.user_kv import USER_KV_EXTRA_ARG
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchFailure,
     BeamBatchRequest,
@@ -35,11 +38,16 @@ from vllm_gr.v1.core.sched.beam_session import (
     GRSessionStatus,
     GRStageCompletion,
 )
+from vllm_gr.v1.core.user_kv_cache import get_user_kv_cache
 from vllm_gr.v1.engine.beam_admission import (
     validate_gr_device_config,
     validate_gr_request,
 )
 
+if TYPE_CHECKING:
+    from vllm_gr.v1.core.user_kv_cache import UserKVCache
+
+logger = init_logger(__name__)
 GR_LOOKAHEAD_DEPTH = 2
 _DRAINING_STATUSES = frozenset(
     {
@@ -133,44 +141,153 @@ class _AdmissionQueue:
 
 
 @contextmanager
-def gr_admission(scheduler: Any):
+def _user_kv_allocation(
+    scheduler: Any, owner: GRSessionState | None, cache: UserKVCache | None
+) -> Iterator[None]:
+    """Supply cached blocks and reclaim idle history only during native scheduling."""
+    user_kv = owner.user_kv if owner is not None else None
+    if cache is None:
+        assert user_kv is None
+        yield
+        return
+    manager = scheduler.kv_cache_manager
+    allocate = manager.allocate_slots
+
+    managed_request_id = None
+    lookup = None
+    failed_prefill_length: int | None = None
+    if owner is not None and user_kv is not None:
+        managed_request_id = owner.request_ids[0]
+        if not owner.issued_stages and can_issue_gr_stage(scheduler, owner):
+            native_request = scheduler.requests[managed_request_id]
+            try:
+                cache.plan_prefill(user_kv, native_request.num_prompt_tokens)
+            except ValueError as error:
+                _begin_terminal_drain(
+                    owner, _make_failure_result(owner, "user_kv_admission", str(error))
+                )
+            else:
+                lookup = manager.get_computed_blocks
+
+    def computed_blocks(request):
+        assert user_kv is not None and lookup is not None
+        if request.request_id == managed_request_id:
+            return cache.computed_blocks(user_kv)
+        return lookup(request)
+
+    def allocate_with_history(request, num_new_tokens, *args, **kwargs):
+        nonlocal failed_prefill_length
+        managed = managed_request_id is not None and request.request_id == managed_request_id
+        if managed:
+            # The async output path caches the prompt after successful sampling.
+            # A pre-replay rejection produces no tokens and must leave no new APC entries.
+            kwargs["delay_cache_blocks"] = True
+        result = allocate(request, num_new_tokens, *args, **kwargs)
+        source = user_kv.source if user_kv is not None else None
+        while result is None and cache.evict_idle(source):
+            result = allocate(request, num_new_tokens, *args, **kwargs)
+        if managed and lookup is not None:
+            failed_prefill_length = request.num_prompt_tokens if result is None else None
+        return result
+
+    try:
+        if lookup is not None:
+            manager.get_computed_blocks = computed_blocks
+        manager.allocate_slots = allocate_with_history
+        yield
+    finally:
+        manager.allocate_slots = allocate
+        if lookup is not None:
+            manager.get_computed_blocks = lookup
+
+    if failed_prefill_length is None:
+        return
+    assert owner is not None and user_kv is not None
+    if (
+        not can_issue_gr_stage(scheduler, owner)
+        or owner.issued_stages
+        or owner._in_flight_dispatches
+        or owner.worker_resources_allocated
+    ):
+        return
+    # Let the failed native schedule unwind before changing which pages the
+    # next Prefill adopts. Its token count already reflects the old lookup.
+    try:
+        if not cache.prepare_cold_prefill_retry(user_kv, failed_prefill_length):
+            return
+    except ValueError as error:
+        _begin_terminal_drain(owner, _make_failure_result(owner, "user_kv_admission", str(error)))
+    _progress(scheduler)
+
+
+@contextmanager
+def gr_admission(scheduler: Any) -> Iterator[None]:
     """Gate native selection and reserve the full logical KV extent on first allocation."""
     owner = _admit_owner(scheduler)
-    if owner is None:
+    cache = get_user_kv_cache(scheduler)
+    if owner is None and cache is None:
         yield
         return
     waiting, skipped = scheduler.waiting, scheduler.skipped_waiting
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
-    allocate = manager.allocate_slots
+    owner_ids = owner.request_ids if owner is not None else ()
 
-    owner_ids = owner.request_ids
-    owner_id_set = frozenset(owner_ids)
+    with _user_kv_allocation(scheduler, owner, cache):
+        allocate = manager.allocate_slots
 
-    def reserve(request, num_new_tokens, *args, **kwargs):
-        if request.request_id not in owner_id_set:
-            raise RuntimeError("Asynchronous scheduling allocation escaped the execution owner")
-        computed = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
-        extent = request.num_prompt_tokens + owner.max_decode_steps
-        kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
-        result = allocate(request, num_new_tokens, *args, **kwargs)
-        if result is None and owner.issued_stages:
-            raise RuntimeError(
-                "Asynchronous scheduling lost reserved KV capacity after Beam generation"
-            )
-        return result
+        def reserve(request, num_new_tokens, *args, **kwargs):
+            assert owner is not None
+            if request.request_id not in owner_ids:
+                raise RuntimeError("Asynchronous scheduling allocation escaped the execution owner")
+            computed = request.num_computed_tokens + kwargs.get("num_new_computed_tokens", 0)
+            extent = request.num_prompt_tokens + owner.max_decode_steps
+            kwargs["num_lookahead_tokens"] = max(0, extent - computed - num_new_tokens)
+            result = allocate(request, num_new_tokens, *args, **kwargs)
+            if result is None and owner.issued_stages:
+                raise RuntimeError(
+                    "Asynchronous scheduling lost reserved KV capacity after Beam generation"
+                )
+            return result
 
-    scheduler.waiting = _AdmissionQueue(waiting, owner_ids)
-    scheduler.skipped_waiting = _AdmissionQueue(skipped, owner_ids)
-    manager.allocate_slots = reserve
-    if not can_issue_gr_stage(scheduler, owner):
-        scheduler.max_num_scheduled_tokens = 0
-    try:
-        yield
-    finally:
-        scheduler.waiting, scheduler.skipped_waiting = waiting, skipped
-        scheduler.max_num_scheduled_tokens = budget
-        manager.allocate_slots = allocate
+        try:
+            if owner is not None:
+                scheduler.waiting = _AdmissionQueue(waiting, owner_ids)
+                scheduler.skipped_waiting = _AdmissionQueue(skipped, owner_ids)
+                if not can_issue_gr_stage(scheduler, owner):
+                    scheduler.max_num_scheduled_tokens = 0
+                manager.allocate_slots = reserve
+            yield
+        finally:
+            scheduler.waiting, scheduler.skipped_waiting = waiting, skipped
+            scheduler.max_num_scheduled_tokens = budget
+            if owner is not None:
+                manager.allocate_slots = allocate
+
+
+def reset_gr_prefix_cache(
+    scheduler: Any, reset_native: Callable[[], bool], *, reset_running_requests: bool
+) -> bool:
+    """Reset native prefixes when GR and the user-history directory are idle."""
+    # Native forced reset cannot safely preempt active GR resources. Weight
+    # updates may leave unstarted sessions queued after pause/drain.
+    sessions = getattr(scheduler, "_gr_v1_sessions", {}).values()
+    if reset_running_requests and any(
+        session.status is not GRSessionStatus.WAITING
+        or session.resource_status is not GRResourceStatus.WAITING
+        or session.in_flight_stages
+        for session in sessions
+    ):
+        logger.warning(
+            "Rejecting reset_prefix_cache(reset_running_requests=True) while GR sessions are active"
+        )
+        return False
+    cache = get_user_kv_cache(scheduler)
+    if cache is None:
+        return reset_native()
+    if any(session.user_kv is not None and session.issued_stages for session in sessions):
+        return False
+    return cache.reset(reset_native)
 
 
 def _drain_resources(scheduler: Any, session: GRSessionState) -> None:
@@ -184,6 +301,10 @@ def _drain_resources(scheduler: Any, session: GRSessionState) -> None:
 
 
 def _release_owner(scheduler: Any, session: GRSessionState) -> None:
+    if session.user_kv is not None:
+        cache = get_user_kv_cache(scheduler)
+        assert cache is not None
+        cache.release(session.user_kv)
     session.resource_status = GRResourceStatus.CLOSED
     _sessions(scheduler).pop(session.session_id, None)
     request_sessions = _request_sessions(scheduler)
@@ -270,6 +391,7 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
     """Validate admission without mutating session, owner or capacity state."""
     if not scheduler.scheduler_config.async_scheduling:
         raise RuntimeError("beam_search requires vLLM async_scheduling")
+    user_kv = None
     try:
         config = getattr(scheduler, "vllm_config", None)
         validate_gr_request(
@@ -278,6 +400,18 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
         if config is not None:
             validate_gr_execution_config(config)
             validate_gr_device_config(config, request)
+        for item in request.items:
+            extra = getattr(item.request.sampling_params, "extra_args", None)
+            if extra is None or USER_KV_EXTRA_ARG not in extra:
+                continue
+            cache = get_user_kv_cache(scheduler)
+            if cache is None or len(request.items) != 1:
+                raise GRAdmissionError("user_kv requires opt-in Ascend Beam with B=1")
+            params = request.beam_params
+            widths = (params.dynamic_beam_widths or ()) + (params.per_parent_beam_widths or ())
+            if any(width != params.beam_width for width in widths):
+                raise GRAdmissionError("user_kv requires fixed Beam width")
+            user_kv = cache.admit(item.request, extra[USER_KV_EXTRA_ARG], params.beam_width)
     except ValueError as error:
         raise GRAdmissionError(str(error)) from error
     session_id = request.batch_id
@@ -346,6 +480,7 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
         # The final Prefill invocation produces output token 0; the remaining
         # max_tokens - 1 invocations are Decode stages.
         max_decode_steps=max(0, request.beam_params.max_tokens - 1),
+        user_kv=user_kv,
     )
 
 
@@ -461,6 +596,15 @@ def attach_gr_stage_metadata(
             f"completed_stages={session.completed_stages}, progress={progress!r}"
         )
     kind = GRStageKind.PREFILL if stage_index == 0 else GRStageKind.DECODE
+    user_kv = session.user_kv
+    if user_kv is not None and kind is GRStageKind.PREFILL:
+        if scheduler_output.num_scheduled_tokens[request_ids[0]] != (
+            native_requests[0].num_prompt_tokens - user_kv.computed_tokens
+        ):
+            raise RuntimeError("native Scheduler changed the user_kv Prefill token count")
+        cache = get_user_kv_cache(scheduler)
+        assert cache is not None
+        cache.record_hit(user_kv)
     output_state = GRDeviceStateRef(session.session_id, stage_index)
     prompt_tokens = tuple(int(request.num_prompt_tokens) for request in native_requests)
     manager = getattr(scheduler, "kv_cache_manager", None)
@@ -516,6 +660,8 @@ def attach_gr_stage_metadata(
         kv_blocks=kv_blocks,
         request_ids=request_ids,
         num_prompt_tokens_by_request=prompt_tokens,
+        user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
+        user_kv_managed=user_kv is not None,
     )
     session._dispatch_records[dispatch_id] = metadata
     session._next_dispatch_id += 1
@@ -651,6 +797,22 @@ def update_gr_from_output(
         _drain_resources(scheduler, session)
         return _stage_completion(session, metadata.stage_index, model_output)
 
+    user_kv = session.user_kv
+    if (
+        user_kv is not None
+        and user_kv.ref.operation == "populate"
+        and metadata.kind is GRStageKind.PREFILL
+        and (terminal_result is None or terminal_result.failure is None)
+    ):
+        try:
+            cache = get_user_kv_cache(scheduler)
+            assert cache is not None
+            cache.stage(
+                user_kv, session.request_ids[0], metadata.kv_blocks[0] if metadata.kv_blocks else ()
+            )
+        except ValueError as error:
+            return _fail_gr_dispatch(scheduler, session, metadata, model_output, str(error))
+
     finished = worker_finished or terminal_result is not None
     if finished or metadata.is_last_stage:
         _begin_terminal_drain(session, terminal_result)
@@ -731,6 +893,20 @@ def _gr_session_ready_to_finalize(session: GRSessionState) -> bool:
     )
 
 
+def user_kv_admission_failure_to_finalize(scheduler: Any) -> GRSessionState | None:
+    """Find a User KV owner that failed before issuing a Worker stage."""
+    sessions = getattr(scheduler, "_gr_v1_sessions", {})
+    owner = sessions.get(getattr(scheduler, "_gr_owner", None))
+    if (
+        owner is not None
+        and owner.user_kv is not None
+        and owner.terminal_result_pending
+        and not owner.issued_stages
+    ):
+        return owner
+    return None
+
+
 def _gr_terminal_result(session: GRSessionState) -> BeamBatchResult:
     result = session._pending_terminal_result
     if result is not None:
@@ -739,6 +915,24 @@ def _gr_terminal_result(session: GRSessionState) -> BeamBatchResult:
         session,
         "worker_result_unavailable",
         "Worker did not return a terminal BeamBatchResult",
+    )
+
+
+def publish_user_kv_history(
+    scheduler: Any, session: GRSessionState, result: BeamBatchResult
+) -> BeamBatchResult:
+    """Publish staged history after a successful session has drained."""
+    user_kv = session.user_kv
+    if user_kv is None or user_kv.ref.operation != "populate" or result.failure is not None:
+        return result
+    cache = get_user_kv_cache(scheduler)
+    assert cache is not None
+    if cache.publish(user_kv):
+        return result
+    return _make_failure_result(
+        session,
+        "user_kv_publish",
+        "Could not retain user history within the available KV capacity",
     )
 
 

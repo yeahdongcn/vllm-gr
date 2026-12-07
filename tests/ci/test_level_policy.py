@@ -6,11 +6,9 @@
 from __future__ import annotations
 
 import json
-import sys
 from dataclasses import dataclass
 from itertools import product
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
@@ -135,7 +133,7 @@ def test_npu_case_specification_partitions_full_parameter_matrix() -> None:
 
 
 def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
-    key = "tests/v1/worker/test_npu_model_runner_patch.py::test_npu_single_step_filters_candidates_before_return_limit"
+    key = "tests/v1/worker/test_model_runner_patch_npu.py::test_npu_single_step_filters_candidates_before_return_limit"
     for device, batch, width, case in product(["cpu", "npu"], [1, 4], [1, 2], ["nan", "finite"]):
         expected = "l1" if device == "cpu" else "l2" if batch == width == 1 else "l4"
         assert (
@@ -156,7 +154,7 @@ def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
         )
         == "l4"
     )
-    key = "tests/ops/test_sliced_logits.py::test_native_logits_forward"
+    key = "tests/ops/test_sliced_logits_gpu.py::test_native_logits_forward"
     common = {
         "device": "cuda",
         "dtype": "float16",
@@ -169,7 +167,7 @@ def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
     assert resolve_level(INVENTORY, key, {**common, "device": "cpu"}, {}) == "l1"
     assert resolve_level(INVENTORY, key, {**common, "dtype": "float64"}, {}) == "l4"
     assert resolve_level(INVENTORY, key, {**common, "slice_mode": "future"}, {}) == "l4"
-    key = "tests/kernels/test_beam_attn_npu_xllm_parity.py::test_cascade_execution_batch_matches_individual_requests"
+    key = "tests/kernels/test_beam_attn_xllm_parity_npu.py::test_cascade_execution_batch_matches_individual_requests"
     assert (
         resolve_level(
             INVENTORY, key, {"batch_size": 1, "decode_step": 0, "num_query_heads": 32}, {}
@@ -177,18 +175,16 @@ def test_cpu_npu_and_gpu_parameters_have_exclusive_levels() -> None:
         == "l2"
     )
     key = (
-        "tests/kernels/test_rec_constrained_topk_cuda.py::test_cuda_supported_specialization_matrix"
+        "tests/kernels/test_rec_constrained_topk_gpu.py::test_cuda_supported_specialization_matrix"
     )
     assert resolve_level(INVENTORY, key, {"dtype": "float32", "step": 0, "top_k": 8}, {}) == "l4"
 
 
-def test_runtime_option_and_default_device_are_classified() -> None:
+@pytest.mark.l1  # type: ignore[misc]
+def test_runtime_option_is_classified() -> None:
     key = "tests/entrypoints/openai/test_serving_beam_search.py::test_serving_beam_search"
     assert resolve_level(INVENTORY, key, {}, {"loops": 1}) == "l3"
     assert resolve_level(INVENTORY, key, {}, {"loops": 2}) == "l4"
-    key = "tests/constraints/test_constraint_table_execution.py::test_npu_default_device_falls_back_without_crash"
-    assert resolve_level(INVENTORY, key, {"device_class": "cpu"}, {}) == "l1"
-    assert resolve_level(INVENTORY, key, {"device_class": "accelerator"}, {}) == "l2"
 
 
 def _make_sample(pytester: pytest.Pytester) -> Path:
@@ -314,16 +310,10 @@ def test_conflict():
         result.stderr.fnmatch_lines(["*Conflicting explicit levels*test_sample.py::test_conflict*"])
 
 
-def test_default_device_collection_does_not_probe_runtime(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.l1  # type: ignore[misc]
+def test_default_device_collection_does_not_execute_tests(
+    pytester: pytest.Pytester,
 ) -> None:
-    fake_execution = ModuleType("vllm_gr.constraints.execution")
-
-    def forbidden_probe(*args: object, **kwargs: object) -> None:
-        raise AssertionError("collection tried to initialize a device")
-
-    fake_execution._default_device = forbidden_probe  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "vllm_gr.constraints.execution", fake_execution)
     pytester.makeconftest('pytest_plugins = ("tests.level_plugin",)')
     pytester.makepyfile(
         test_default_device="""
@@ -333,11 +323,26 @@ def test_default(device_class):
     raise AssertionError('collect-only must not execute the test')
 """
     )
-    original = "tests/constraints/test_constraint_table_execution.py::test_npu_default_device_falls_back_without_crash"
     manifest = pytester.path / "levels.json"
     manifest.write_text(
         json.dumps(
-            {"version": 1, "tests": {"test_default_device.py::test_default": INVENTORY[original]}}
+            {
+                "version": 1,
+                "tests": {
+                    "test_default_device.py::test_default": {
+                        "rules": [
+                            {
+                                "level": "l1",
+                                "when": {"eq": "cpu", "ref": "params.device_class"},
+                            },
+                            {
+                                "level": "l2",
+                                "when": {"eq": "accelerator", "ref": "params.device_class"},
+                            },
+                        ]
+                    }
+                },
+            }
         ),
         encoding="utf-8",
     )

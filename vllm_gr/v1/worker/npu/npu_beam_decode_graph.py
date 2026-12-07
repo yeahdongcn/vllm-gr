@@ -4,11 +4,15 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.v1.cudagraph_dispatcher import CUDAGraphMode
 from vllm_ascend.compilation.acl_graph import ACLGraphWrapper
+
+if TYPE_CHECKING:
+    from vllm.forward_context import ForwardContext
+    from vllm.v1.cudagraph_dispatcher import BatchDescriptor
 
 
 class NPUBeamGraphModel(ACLGraphWrapper):  # type: ignore[misc]
@@ -70,9 +74,20 @@ class NPUBeamGraphModel(ACLGraphWrapper):  # type: ignore[misc]
     def graph_ready(self, num_tokens: int) -> bool:
         from vllm.v1.cudagraph_dispatcher import BatchDescriptor
 
-        descriptor = BatchDescriptor(num_tokens=num_tokens, uniform=True)
-        entry = self.beam_wrapper.concrete_aclgraph_entries.get(descriptor)
-        return entry is not None and entry.aclgraph is not None
+        return self._has_capture(BatchDescriptor(num_tokens=num_tokens, uniform=True))
+
+    def can_replay_full_beam(self, context: ForwardContext) -> bool:
+        """Use the live dispatch descriptor and Beam route to qualify replay."""
+        return (
+            self._is_beam_forward()
+            and context.cudagraph_runtime_mode == CUDAGraphMode.FULL
+            and not context.skip_compiled
+            and self._has_capture(context.batch_descriptor)
+        )
+
+    def _has_capture(self, descriptor: BatchDescriptor | None) -> bool:
+        entry = self.concrete_aclgraph_entries.get(descriptor)
+        return getattr(entry, "aclgraph", None) is not None
 
 
 def install_npu_beam_graph_model(runner: Any) -> NPUBeamGraphModel:
@@ -88,7 +103,7 @@ def install_npu_beam_graph_model(runner: Any) -> NPUBeamGraphModel:
     # are already staged. Native PIECEWISE mode does not allocate one.
     update_stream = getattr(runner, "update_stream", None)
     if update_stream is None:
-        update_stream = torch.npu.Stream(device=runner.device)
+        update_stream = torch.npu.Stream(device=runner.device)  # type: ignore[attr-defined]
     model = NPUBeamGraphModel(
         runner.model,
         runner.vllm_config,

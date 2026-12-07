@@ -20,6 +20,7 @@ from vllm_gr.constraints.table import (
     MAX_CONSTRAINT_TABLE_BYTES,
     ConstraintTable,
     ConstraintTableMetadata,
+    trie_pair_key,
     validate_constraint_table,
 )
 
@@ -85,7 +86,7 @@ class ConstraintTableArtifactCompiler:
             # These arrays are private to this compilation. Rebase them before joining roots.
             arrays.prefix1_offsets[:] += pair_base
             arrays.prefix2_value_offsets[:] += value_base
-            arrays.prefix1_pair_keys[:] += trie_id * self.vocab_size**2
+            arrays.prefix1_pair_keys[:] += trie_pair_key(trie_id, self.vocab_size, 0, 0)
             first_offsets.append(first_offsets[-1] + arrays.first_token_ids.size)
             pair_base += arrays.prefix1_values.size
             value_base += arrays.prefix2_values.size

@@ -12,15 +12,20 @@ from typing import Any, Literal
 import pytest
 import torch
 
-from tests.helpers.gr_config import engine_args_from_file
+from tests.helpers.gr_config import engine_args_from_file, test_platform
 from vllm_gr.config import GRConfig, gr_config_from_mapping, gr_config_to_mapping
-from vllm_gr.platforms.legacy import legacy_config_service
+from vllm_gr.v1.attention.backends.ascend.beam_attn import AscendBeamAttentionImpl
 from vllm_gr.v1.attention.backends.beam_attn_gpu import (
     GPUBeamAttentionBatch,
     validate_short_suffix_attention,
 )
-from vllm_gr.v1.attention.backends.beam_attn_metadata import BeamAttentionMetadata
-from vllm_gr.v1.beam.attention_context import BeamAttentionContext
+from vllm_gr.v1.attention.backends.cuda.beam_attn import CudaBeamAttentionImpl
+from vllm_gr.v1.attention.backends.cuda.context import (
+    CudaBeamAttentionContext as BeamAttentionContext,
+)
+from vllm_gr.v1.attention.backends.cuda.metadata import (
+    CudaBeamAttentionMetadata as BeamAttentionMetadata,
+)
 
 
 @pytest.fixture
@@ -158,7 +163,11 @@ def _short_suffix_engine_config(
             backend="CUSTOM" if custom else None, flash_attn_version=fa_version
         ),
         cache_config=CacheConfig(enable_prefix_caching=False),
-        scheduler_config=SimpleNamespace(async_scheduling=True, enable_chunked_prefill=False),
+        scheduler_config=SimpleNamespace(
+            async_scheduling=True, enable_chunked_prefill=False, max_num_batched_tokens=8192
+        ),
+        model_config=SimpleNamespace(is_hybrid=False),
+        use_v2_model_runner=False,
     )
     from vllm_gr.config import load_gr_config
 
@@ -172,8 +181,8 @@ def _short_suffix_engine_config(
     monkeypatch.setattr(arg_utils_gr, "origin_create_engine_config", lambda *args: config)
     monkeypatch.setattr(
         arg_utils_gr,
-        "engine_config_service",
-        lambda: legacy_config_service("cuda" if cuda else "npu"),
+        "get_current_gr_platform",
+        lambda: test_platform("cuda" if cuda else "npu"),
     )
     return config, args
 
@@ -247,7 +256,7 @@ def test_fusion_preserves_platform_auto_selection(
     from vllm.v1.attention.backends import fa_utils
 
     from vllm_gr.engine import arg_utils_gr
-    from vllm_gr.v1.attention.backends import beam_attn, beam_attn_gpu
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
 
     config, args = _short_suffix_engine_config(
         tmp_path, monkeypatch, source, enabled=enabled, fa_version=fa_version
@@ -257,6 +266,7 @@ def test_fusion_preserves_platform_auto_selection(
         fa_utils,
         "current_platform",
         SimpleNamespace(
+            is_cuda=lambda: True,
             is_xpu=lambda: False,
             is_rocm=lambda: False,
             get_device_capability=lambda: DeviceCapability(capability, 0),
@@ -265,9 +275,7 @@ def test_fusion_preserves_platform_auto_selection(
     monkeypatch.setattr(
         flash_backend, "is_fa_version_supported", lambda version: version in (2, default_version)
     )
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", True)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", False)
-    monkeypatch.setattr(beam_attn, "_get_platform_execution_module", lambda: beam_attn_gpu)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
     # Exercise the installed vLLM selector, including device fallbacks.
     if fa_version == 3 and capability == 8:
         pytest.skip("explicit FA3 is not supported on SM8x")
@@ -285,7 +293,7 @@ def test_fusion_preserves_platform_auto_selection(
         "sliding_window": None,
         "kv_cache_dtype": "auto",
     }
-    impl = beam_attn.BeamAttentionImpl(**kwargs)
+    impl = CudaBeamAttentionImpl(**kwargs)
     assert impl.vllm_flash_attn_version == expected
     assert impl.supports_quant_query_input is (enabled is False)
 
@@ -625,7 +633,7 @@ def _run_cascade(monkeypatch: pytest.MonkeyPatch, case: SimpleNamespace) -> list
         output.copy_(prefix + 50)
 
     # Routing is tested on CPU; numerical/device-length repair is exercised
-    # with actual CUDA backends in test_beam_short_suffix.py.
+    # with actual CUDA backends in test_beam_short_suffix_gpu.py.
     def clear_empty(state: Any, cu_q: torch.Tensor, lengths: torch.Tensor) -> Any:
         assert torch.all(lengths > 0)
         return state
@@ -730,7 +738,8 @@ def test_layer_constructor_validates_before_execution(
 ) -> None:
     import vllm.config
 
-    from vllm_gr.v1.attention.backends import beam_attn
+    from vllm_gr.v1.attention.backends import beam_attn_gpu
+    from vllm_gr.v1.attention.backends.ascend import beam_attn as ascend
 
     config = SimpleNamespace(
         additional_config={},
@@ -742,12 +751,10 @@ def test_layer_constructor_validates_before_execution(
         **({"enable_short_suffix_attention": enabled} if enabled is not None else {}),
     ).write_to_vllm_config(config)
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: config)
-    monkeypatch.setattr(beam_attn, "CUDA_DEVICE", cuda)
-    monkeypatch.setattr(beam_attn, "NPU_DEVICE", not cuda)
+    monkeypatch.setattr(beam_attn_gpu, "is_available", lambda: True)
+    monkeypatch.setattr(beam_attn_gpu, "get_flash_attn_version", lambda **kwargs: 2)
     monkeypatch.setattr(
-        beam_attn,
-        "_get_platform_execution_module",
-        lambda: SimpleNamespace(get_flash_attn_version=lambda **kwargs: 2),
+        ascend, "import_module", lambda path: SimpleNamespace(is_available=lambda: True)
     )
     kwargs: dict[str, Any] = {
         "num_heads": 16,
@@ -759,18 +766,19 @@ def test_layer_constructor_validates_before_execution(
         "kv_cache_dtype": "auto",
         "logits_soft_cap": 10.0,
     }
+    impl_cls = CudaBeamAttentionImpl if cuda else AscendBeamAttentionImpl
     active = cuda and width is not None and enabled is not False
     if not cuda:
         with pytest.raises(NotImplementedError, match="logits_soft_cap"):
-            beam_attn.BeamAttentionImpl(**kwargs)
+            impl_cls(**kwargs)
     elif active:
         with pytest.raises(ValueError, match="softcap"):
-            beam_attn.BeamAttentionImpl(**kwargs)
+            impl_cls(**kwargs)
     else:
-        beam_attn.BeamAttentionImpl(**kwargs)
+        impl_cls(**kwargs)
 
     kwargs["logits_soft_cap"] = 0.0
-    impl = beam_attn.BeamAttentionImpl(**kwargs)
+    impl = impl_cls(**kwargs)
     assert impl.supports_quant_query_input is (not active)
 
 
@@ -836,11 +844,3 @@ def test_fused_suffix_uses_the_fa2_emulating_kernel_for_every_prefix_backend(
 
 
 pytestmark = pytest.mark.cpu_test
-
-
-@pytest.fixture(autouse=True)
-def _isolate_backend_plan_admission(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise configuration policy independently of a native backend install."""
-    from vllm_gr.platforms import planning
-
-    monkeypatch.setattr(planning, "admit_backend_plan", lambda config: None)

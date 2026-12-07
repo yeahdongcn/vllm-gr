@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-GR project
-"""Lightweight installation markers and native runner completeness checks."""
+"""Lightweight ModelRunner execution and patch contracts."""
 
 from typing import Any
 
@@ -28,6 +28,10 @@ _WORKER_V2_ADD_REQUESTS_PATCH_MARKER = "_vllm_gr_beam_add_requests_v2_patch"
 # same constants without a circular import.
 _CONSTRAINT_LOAD_PATCH_MARKER = "_vllm_gr_constraint_load_patched"
 _CONSTRAINT_SHUTDOWN_PATCH_MARKER = "_vllm_gr_constraint_shutdown_patched"
+
+
+class UserKVGraphReplayRejected(RuntimeError):
+    """A managed stage failed a replay check before submitting graph work."""
 
 
 def is_worker_runner_v2_patched(runner_class: Any) -> bool:

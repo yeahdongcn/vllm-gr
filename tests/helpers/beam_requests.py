@@ -19,10 +19,12 @@ from vllm_gr.v1.beam.batch_contracts import (
 )
 
 
-def make_batch_request(max_tokens: int = 3) -> BeamBatchRequest:
+def make_batch_request(
+    max_tokens: int = 3, *, request_id: str = "session-0", prompt_token_ids: list[int] | None = None
+) -> BeamBatchRequest:
     request = EngineCoreRequest(
-        request_id="session-0",
-        prompt_token_ids=[1, 2, 3],
+        request_id=request_id,
+        prompt_token_ids=[1, 2, 3] if prompt_token_ids is None else prompt_token_ids,
         mm_features=None,
         sampling_params=SamplingParams(max_tokens=max_tokens, temperature=0.0, ignore_eos=True),
         pooling_params=None,
@@ -33,7 +35,7 @@ def make_batch_request(max_tokens: int = 3) -> BeamBatchRequest:
     )
     return BeamBatchRequest(
         protocol_version=BEAM_BATCH_PROTOCOL_VERSION,
-        batch_id="session-0",
+        batch_id=request_id,
         items=(BeamBatchItem(item_index=0, request=request),),
         beam_params=BeamBatchParams(
             beam_width=4,

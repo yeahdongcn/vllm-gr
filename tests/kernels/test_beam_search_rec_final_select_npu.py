@@ -186,6 +186,93 @@ def test_final_select_compacts_history_from_configured_capacity(
     assert buffers.worker_decode_steps == current_step + 1
 
 
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "request_num,beam_width,candidate_top_k,result_width,current_step",
+    [
+        (1, 128, 128, 128, 1),
+        (1, 128, 128, 128, 5),
+        (8, 128, 128, 128, 3),
+        (2, 128, 256, 64, 5),
+        (1, 64, 128, 128, 2),
+    ],
+)
+def test_final_select_npu_production_result_widths(
+    request_num: int,
+    beam_width: int,
+    candidate_top_k: int,
+    result_width: int,
+    current_step: int,
+) -> None:
+    """The deployed width (128) and wide candidates match the reference."""
+    inputs = _build_inputs(request_num, beam_width, candidate_top_k, current_step)
+    expected = _beam_search_rec_final_select_torch(*inputs, current_step, result_width)
+    actual = custom_ops.beam_search_rec_final_select(
+        *(tensor.to(DEVICE) for tensor in inputs), current_step, result_width
+    )
+    torch.npu.synchronize()
+    for npu_tensor, exp_tensor in zip(actual, expected, strict=True):
+        torch.testing.assert_close(npu_tensor.cpu(), exp_tensor, rtol=0, atol=1e-5)
+
+
+@pytest.mark.l2
+def test_final_select_npu_masked_invalid_candidates() -> None:
+    """Invalid candidates reach the op as ``-inf`` columns.
+
+    The NPU stage runner masks ``~valid_mask`` with ``-inf`` before the last
+    decision.  Rows with valid candidates match the reference exactly; a
+    request whose candidates are all invalid yields ``-inf`` scores without
+    NaN.  Its survivor order is an exact-tie artefact and is not asserted.
+    """
+    request_num, beam_width, candidate_top_k, result_width, current_step = 2, 128, 128, 64, 2
+    inputs = list(_build_inputs(request_num, beam_width, candidate_top_k, current_step))
+    top_probs = inputs[2]
+    valid = torch.rand(request_num * beam_width, candidate_top_k) > 0.02
+    valid[:beam_width, 3:] = False
+    valid[beam_width:] = False
+    top_probs.masked_fill_(~valid, float("-inf"))
+
+    actual = custom_ops.beam_search_rec_final_select(
+        *(tensor.to(DEVICE) for tensor in inputs), current_step, result_width
+    )
+    torch.npu.synchronize()
+    expected = _beam_search_rec_final_select_torch(*inputs, current_step, result_width)
+    # Request 0 (rows [0, result_width)) has valid candidates; request 1 is
+    # the all-invalid request.
+    for exp_tensor, npu_tensor in zip(expected[:3], actual[:3], strict=True):
+        torch.testing.assert_close(
+            npu_tensor.cpu()[:result_width], exp_tensor[:result_width], rtol=0, atol=1e-5
+        )
+    exp_sequence = expected[3][0]
+    torch.testing.assert_close(actual[3].cpu()[0], exp_sequence, rtol=0, atol=0)
+
+    scores = actual[2].cpu()[result_width:]
+    assert torch.isneginf(scores).all()
+    assert not scores.isnan().any()
+    assert actual[3].shape == (request_num, result_width, current_step + 1)
+
+
+@pytest.mark.l2
+@pytest.mark.parametrize(
+    "candidate_top_k,result_width,match",
+    [
+        (128, 33, "result_width must be a multiple of 32"),
+        (12, 128, "candidate_top_k must be a multiple of 8"),
+    ],
+)
+def test_final_select_npu_rejects_unaligned_widths(
+    candidate_top_k: int, result_width: int, match: str
+) -> None:
+    """The wrapper rejects kernel-unsupported widths before any device call."""
+    from vllm_gr.ops.npu import beam_ops
+
+    inputs = _build_inputs(1, 128, candidate_top_k, 2)
+    with pytest.raises(ValueError, match=match):
+        beam_ops.beam_search_rec_final_select(
+            *(tensor.to(DEVICE) for tensor in inputs), 2, result_width
+        )
+
+
 def test_final_select_npu_output_contract() -> None:
     """Output dtypes/devices follow the xllm contract."""
     request_num, beam_width, candidate_top_k, current_step = 1, 8, 32, 1

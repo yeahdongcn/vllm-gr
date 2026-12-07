@@ -11,8 +11,8 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from vllm_gr.config.models import MAX_CONSTRAINT_CANDIDATE_WIDTH as MAX_TOP_K
 from vllm_gr.constraints.compiler import (
-    MAX_TOP_K,
     ConstraintTableCompiler,
     ConstraintTableResource,
     validate_resource_tables,
@@ -400,7 +400,7 @@ def test_validate_rejects_empty_first_token_ids_directly(tokenizer: MagicMock) -
         max_prefix2_degree=resource.max_prefix2_degree,
         vocab_size=resource.vocab_size,
     )
-    with pytest.raises(ValueError, match="exactly match"):
+    with pytest.raises(ValueError, match="non-empty"):
         validate_resource_tables(tampered)
 
 

@@ -89,6 +89,12 @@ def _load_setup_module() -> _SetupModule:
             {"msgspec", "regex", "safetensors", "pyyaml"},
             {"vllm"},
         ),
+        (
+            "musa",
+            {"numpy<2", "msgspec", "regex", "safetensors>=0.6.2", "PyYAML>=6.0"},
+            {"numpy", "msgspec", "regex", "safetensors", "pyyaml"},
+            {"vllm", "torch", "opencv-python-headless"},
+        ),
     ],
 )
 def test_get_install_requires_by_device(
@@ -316,7 +322,14 @@ def package_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.parametrize(  # type: ignore[misc]
     ("source_device", "device"),
-    [("cuda", "cuda"), ("npu", "npu"), ("cpu", "cpu"), ("cpu", "cuda"), ("cuda", "npu")],
+    [
+        ("cuda", "cuda"),
+        ("npu", "npu"),
+        ("cpu", "cpu"),
+        ("musa", "musa"),
+        ("cpu", "cuda"),
+        ("cuda", "npu"),
+    ],
 )
 def test_sdist_wheel_metadata(
     tmp_path: Path,
@@ -388,6 +401,8 @@ def test_sdist_wheel_metadata(
     requirements = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
     runtime = [str(req) for req in requirements if req.name == "vllm" and req.marker is None]
     assert runtime == ([_requirement_line("cuda", "vllm")] if device == "cuda" else [])
+    if device == "musa":
+        assert [str(req) for req in requirements if req.name == "numpy"] == ["numpy<2"]
     assert not any(req.name == "black" for req in requirements)
 
 

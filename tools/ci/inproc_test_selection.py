@@ -7,9 +7,9 @@ import os
 
 INPROC_TEST_FILES = frozenset(
     {
-        "tests/kernels/test_gpu_dynamic_beam_model.py",
-        "tests/kernels/test_gpu_dynamic_beam_graph_parity.py",
-        "tests/kernels/test_gpu_dynamic_beam_parity.py",
+        "tests/kernels/test_dynamic_beam_model_gpu.py",
+        "tests/kernels/test_dynamic_beam_graph_parity_gpu.py",
+        "tests/kernels/test_dynamic_beam_parity_gpu.py",
     }
 )
 

@@ -40,6 +40,21 @@ def token_id_window(first: IntArray, second: IntArray, third: IntArray) -> tuple
     return start, max(int(ids.max()) for ids in arrays) + 1 - start
 
 
+def trie_row(trie_id: int, vocab_size: int, token_id: int) -> int:
+    """CSR row of a root's first-level token: ``trie_id * V + a``."""
+    return trie_id * vocab_size + token_id
+
+
+def trie_pair_key(trie_id: int, vocab_size: int, first: int, second: int) -> int:
+    """Sorted pair key of a root's (a, b): ``trie_id * V^2 + a * V + b``."""
+    return trie_id * vocab_size * vocab_size + first * vocab_size + second
+
+
+def row_pair_keys(rows: Any, second: Any, vocab_size: int) -> Any:
+    """Vectorized ``row * V + b`` for row IDs that already include the root."""
+    return rows * vocab_size + second
+
+
 @dataclass(frozen=True, slots=True)
 class ConstraintTableMetadata:
     """Small metadata values required to validate and identify a table."""
@@ -303,7 +318,7 @@ def _pair_keys_match(
     trie_id: int = 0,
 ) -> bool:
     for token_value in first:
-        token_id = trie_id * vocab_size + int(token_value)
+        token_id = trie_row(trie_id, vocab_size, int(token_value))
         begin = int(offsets[token_id])
         end = int(offsets[token_id + 1])
         base = token_id * vocab_size
@@ -355,21 +370,68 @@ def validate_constraint_table(table: ConstraintTable) -> None:
             f"the {MAX_CONSTRAINT_TABLE_BYTES} byte limit"
         )
 
-    vocab_size = metadata.vocab_size
-    first = table.first_token_ids
-    offsets1 = table.prefix1_offsets
-    values1 = table.prefix1_values
-    pair_keys = table.prefix1_pair_keys
-    offsets2 = table.prefix2_value_offsets
-    values2 = table.prefix2_values
-    root_offsets = table.root_offsets
-    if root_offsets.shape != (metadata.trie_count + 1,):
+    derived1, derived2 = validate_csr_tables(
+        first_token_ids=table.first_token_ids,
+        prefix1_offsets=table.prefix1_offsets,
+        prefix1_values=table.prefix1_values,
+        prefix1_pair_keys=table.prefix1_pair_keys,
+        prefix2_value_offsets=table.prefix2_value_offsets,
+        prefix2_values=table.prefix2_values,
+        root_offsets=table.root_offsets,
+        vocab_size=metadata.vocab_size,
+        trie_count=metadata.trie_count,
+    )
+    if metadata.max_prefix1_degree != derived1:
+        raise ValueError(
+            f"max_prefix1_degree {metadata.max_prefix1_degree} does not "
+            f"match derived degree {derived1}"
+        )
+    if metadata.max_prefix2_degree != derived2:
+        raise ValueError(
+            f"max_prefix2_degree {metadata.max_prefix2_degree} does not "
+            f"match derived degree {derived2}"
+        )
+
+
+def validate_csr_tables(
+    *,
+    first_token_ids: NDArray[np.int32],
+    prefix1_offsets: NDArray[np.int32],
+    prefix1_values: NDArray[np.int32],
+    prefix1_pair_keys: NDArray[np.int64],
+    prefix2_value_offsets: NDArray[np.int32],
+    prefix2_values: NDArray[np.int32],
+    root_offsets: NDArray[np.int32],
+    vocab_size: int,
+    trie_count: int,
+    require_positive_prefix2: bool = True,
+    require_sorted_prefix2: bool = True,
+) -> tuple[int, int]:
+    """Validate the six-table CSR layout and return the derived max degrees.
+
+    This is the single implementation of the structural and semantic checks
+    shared by the compiled-resource validator and the loaded-artifact
+    validator. Callers own their metadata, dtype and size checks.
+
+    Artifacts require non-empty third-token buckets with strictly increasing
+    values. Compiled resources disable ``require_positive_prefix2`` and
+    ``require_sorted_prefix2`` to preserve sparse input with empty buckets,
+    unsorted values or duplicates. Offset bounds and token ranges still apply.
+    """
+
+    first = first_token_ids
+    offsets1 = prefix1_offsets
+    values1 = prefix1_values
+    pair_keys = prefix1_pair_keys
+    offsets2 = prefix2_value_offsets
+    values2 = prefix2_values
+    if root_offsets.shape != (trie_count + 1,):
         raise ValueError("first_token_offsets must have trie_count + 1 entries")
     if int(root_offsets[0]) != 0 or int(root_offsets[-1]) != first.size:
         raise ValueError("first_token_offsets must cover first_token_ids")
     _validate_offsets(root_offsets, "first_token_offsets", require_positive=False)
 
-    if offsets1.shape != (metadata.trie_count * vocab_size + 1,):
+    if offsets1.shape != (trie_count * vocab_size + 1,):
         raise ValueError(
             f"prefix1_offsets must have shape (trie_count * vocab_size + 1,), got {offsets1.shape}"
         )
@@ -383,17 +445,9 @@ def validate_constraint_table(table: ConstraintTable) -> None:
         raise ValueError("prefix1_pair_keys length must equal prefix1_values length")
 
     derived1 = _validate_offsets(offsets1, "prefix1_offsets", require_positive=False)
-    derived2 = _validate_offsets(offsets2, "prefix2_value_offsets", require_positive=True)
-    if metadata.max_prefix1_degree != derived1:
-        raise ValueError(
-            f"max_prefix1_degree {metadata.max_prefix1_degree} does not "
-            f"match derived degree {derived1}"
-        )
-    if metadata.max_prefix2_degree != derived2:
-        raise ValueError(
-            f"max_prefix2_degree {metadata.max_prefix2_degree} does not "
-            f"match derived degree {derived2}"
-        )
+    derived2 = _validate_offsets(
+        offsets2, "prefix2_value_offsets", require_positive=require_positive_prefix2
+    )
 
     for name, values in (
         ("first_token_ids", first),
@@ -407,11 +461,13 @@ def validate_constraint_table(table: ConstraintTable) -> None:
         raise ValueError("first_token_ids must be non-empty")
     if values1.size and not _values_increase_within_buckets(values1, offsets1):
         raise ValueError("prefix1_values must be strictly increasing within each bucket")
-    for trie_id in range(metadata.trie_count):
+    for trie_id in range(trie_count):
         root_first = first[root_offsets[trie_id] : root_offsets[trie_id + 1]]
         if root_first.size == 0 or not _is_strictly_increasing(root_first):
             raise ValueError("first_token_ids must be non-empty and strictly increasing per root")
-        root_rows = offsets1[trie_id * vocab_size : (trie_id + 1) * vocab_size + 1]
+        root_rows = offsets1[
+            trie_row(trie_id, vocab_size, 0) : trie_row(trie_id + 1, vocab_size, 0) + 1
+        ]
         if not _active_tokens_match(root_first, root_rows):
             raise ValueError(
                 "first_token_ids must exactly match prefix1_offsets tokens with positive degree"
@@ -422,5 +478,10 @@ def validate_constraint_table(table: ConstraintTable) -> None:
             )
     if pair_keys.size > 1 and not _is_strictly_increasing(pair_keys):
         raise ValueError("prefix1_pair_keys must be strictly increasing")
-    if values2.size and not _values_increase_within_buckets(values2, offsets2):
+    if (
+        require_sorted_prefix2
+        and values2.size
+        and not _values_increase_within_buckets(values2, offsets2)
+    ):
         raise ValueError("prefix2_values must be strictly increasing within each bucket")
+    return derived1, derived2

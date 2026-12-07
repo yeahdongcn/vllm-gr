@@ -77,7 +77,7 @@ def test_reload_trie_switches_then_releases_old_table_on_expiry(
 ) -> None:
     import numpy as np
 
-    from tests.constraints.test_cpu_backend import _select
+    from tests.constraints.test_constraint_selection import _select
     from tests.constraints.test_loader import _config
     from tests.constraints.test_table import make_table
     from vllm_gr.constraints import versioned_table

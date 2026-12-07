@@ -19,9 +19,11 @@ from contextlib import nullcontext
 from importlib.metadata import version
 from pathlib import Path
 
+from benchmarks.beam_search.compare_latency_ab import artifact_workload_digest
 from benchmarks.beam_search.recall_diagnostics import (
     model_file_manifest,
     prefix_environment,
+    prompt_workload_digest,
     token_digest,
 )
 from benchmarks.beam_search.sid_validation import validate_sid_tokens
@@ -438,6 +440,11 @@ def main():
             args.model.resolve(), args.catalog_path.resolve(), artifact
         )
         logger.info("constraint_artifact=%s digest=%s", artifact, artifact_digest)
+        constraint_identity = artifact_workload_digest(
+            artifact.parent,
+            {"artifact_digest": artifact_digest, "tokenizer_digest": tokenizer_digest},
+            artifact_path=artifact,
+        )
         config = recall_gr_config(
             beam_width=args.n,
             batch_size=args.batch_size,
@@ -550,6 +557,12 @@ def main():
                     time_per_sample=elapsed / len(samples),
                     artifact_digest=artifact_digest,
                     tokenizer_digest=tokenizer_digest,
+                    constraint_workload_digest=constraint_identity,
+                    prompt_workload_digest=prompt_workload_digest(
+                        (token_digest(tokens) for tokens in item["token_rows"]),
+                        tokenizer.convert_tokens_to_ids(params.begin_token),
+                        tokenizer.convert_tokens_to_ids(params.end_token),
+                    ),
                 )
                 output = item["result_dir"] / (
                     f"{args.model.name}_{task}_bw{args.n}_bs{args.batch_size}_{len(samples)}.json"

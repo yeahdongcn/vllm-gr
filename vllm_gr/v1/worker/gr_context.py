@@ -82,24 +82,16 @@ def get_beam_graph_runtime_stats(worker: Any) -> dict[str, Any]:
         stats["prefill_graph_full_dispatches"] = counts["FULL"]
         stats["prefill_graph_piecewise_dispatches"] = counts["PIECEWISE"]
         stats["prefill_graph_none_dispatches"] = counts["NONE"]
-    device_type = str(getattr(runner, "device", "")).split(":", 1)[0].lower()
-    if device_type == "npu" or hasattr(runner, "_gr_npu_beam_graph_shapes"):
-        stats.update(
-            {
-                "beam_graph_batch_size": int(getattr(config, "beam_graph_batch_size", 1)),
-                "captured_shapes": sorted(
-                    tuple(int(value) for value in shape)
-                    for shape in getattr(runner, "_gr_npu_beam_graph_shapes", ())
-                ),
-                "fallbacks": int(getattr(runner, "_beam_graph_fallback_count", 0)),
-                "fallback_reasons": dict(getattr(runner, "_beam_graph_fallback_reasons", {})),
-            }
-        )
+    extra_stats = getattr(runner, "gr_graph_runtime_stats", None)
+    if callable(extra_stats):
+        stats.update(extra_stats())
     return stats
 
 
-def _create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> Any:
-    """Create a BeamAttentionContext with sizing derived from model + GRConfig.
+def _create_beam_context(
+    runner: Any, gr_cfg: Any, max_batch: int = 1, *, context_cls: type, **context_options: Any
+) -> Any:
+    """Construct the explicitly selected context with model + GRConfig geometry.
 
     Shared by the dummy-capture paths (GPU/NPU ``capture_beam_decode_graph``)
     and the persistent NPU stage runner so
@@ -115,6 +107,8 @@ def _create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> Any:
             ``beam_max_decode_steps``).  ``beam_max_width`` must not be
             None — callers must guard before reaching this function.
         max_batch: Maximum concurrent beam search sessions.
+        context_cls: Concrete implementation selected by the caller.
+        context_options: Implementation-owned options, forwarded without device inference.
 
     Returns:
         A new ``BeamAttentionContext``.
@@ -127,12 +121,10 @@ def _create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> Any:
             "beam_max_width must be set before creating a BeamAttentionContext "
             "(beam KV pool is disabled when beam_max_width is None)"
         )
-    from vllm_gr.v1.beam.attention_context import BeamAttentionContext
-
     model_config = runner.model_config
     parallel_config = runner.parallel_config
 
-    return BeamAttentionContext(
+    return context_cls(
         max_batch=max_batch,
         max_beams=int(gr_cfg.beam_max_width),
         num_kv_heads=model_config.get_num_kv_heads(parallel_config),
@@ -141,7 +133,5 @@ def _create_beam_context(runner: Any, gr_cfg: Any, max_batch: int = 1) -> Any:
         num_layers=model_config.get_num_layers(parallel_config),
         device=runner.device,
         dtype=model_config.dtype,
-        enable_short_suffix_attention=(
-            runner.device.type == "cuda" and gr_cfg.enable_short_suffix_attention
-        ),
+        **context_options,
     )
