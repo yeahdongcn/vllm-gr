@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 class MUSAPlatform(GRPlatform, NativeMUSAPlatform):
     backend_id = "musa"
+    canonical_constraint_backend = "cuda"
     native_platform_type = NativeMUSAPlatform
     default_use_v2_model_runner = False
     default_worker_decision = True

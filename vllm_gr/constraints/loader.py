@@ -315,8 +315,8 @@ def _load_cuda_backend(
         )
     if dtype not in (torch.float16, torch.bfloat16):
         raise ValueError(f"CUDA constraint logits must be fp16/bf16, got {dtype}")
-    if device.type != "cuda":
-        raise RuntimeError(f"CUDA constraint backend requires a CUDA device, got {device}")
+    if device.type not in ("cuda", "musa"):
+        raise RuntimeError(f"CUDA constraint backend requires a CUDA or MUSA device, got {device}")
     table = _load_table(config, vocab_size=vocab_size)
     backend, cases = _upload_cuda_backend(
         table,
