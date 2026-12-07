@@ -11,6 +11,7 @@ import torch
 
 from tests.helpers.gr_config import worker_config
 from vllm_gr.config import GRConfig
+from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
 from vllm_gr.v1.beam.dispatch import GRStageKind
 from vllm_gr.v1.worker import gr_context as _gr_context
 from vllm_gr.v1.worker.cuda.v1 import gpu_model_runner_patch as gpu_patch
@@ -749,7 +750,7 @@ def test_create_beam_context_uses_grconfig_params(device: str, enabled: bool | N
     with patch("vllm_gr.v1.attention.backends.cuda.context.CudaBeamAttentionContext") as MockCtx:
         mock_instance = MagicMock()
         MockCtx.return_value = mock_instance
-        gpu_patch._create_beam_context(runner, gr_cfg, max_batch=1)
+        create_beam_context(runner, gr_cfg, max_batch=1)
         MockCtx.assert_called_once()
         call_kwargs = MockCtx.call_args[1]
         # gr_cfg params must flow through directly
@@ -778,7 +779,7 @@ def test_create_beam_context_dtype_from_model_config() -> None:
 
     with patch("vllm_gr.v1.attention.backends.cuda.context.CudaBeamAttentionContext") as MockCtx:
         MockCtx.return_value = MagicMock()
-        gpu_patch._create_beam_context(runner, gr_cfg)
+        create_beam_context(runner, gr_cfg)
         call_kwargs = MockCtx.call_args[1]
         assert call_kwargs["dtype"] is torch.bfloat16
         assert call_kwargs["enable_short_suffix_attention"] is True
@@ -795,12 +796,11 @@ def test_capture_create_dummy_context_creates_session_and_beam_info() -> None:
 
     gr_cfg = SimpleNamespace(beam_max_width=128, beam_max_decode_steps=5)
 
-    with patch(
-        "vllm_gr.v1.worker.cuda.v1.gpu_model_runner_patch._create_beam_context"
-    ) as mock_create:
+    with patch.object(gpu_patch, "get_current_gr_platform") as mock_platform:
         mock_context = MagicMock()
         mock_context.registry.allocate.return_value = 0
-        mock_create.return_value = mock_context
+        create_context = mock_platform.return_value.create_beam_context
+        create_context.return_value = mock_context
 
         with patch("vllm_gr.v1.beam.session.BeamSearchSession") as MockSession:
             mock_session = MagicMock()
@@ -817,6 +817,8 @@ def test_capture_create_dummy_context_creates_session_and_beam_info() -> None:
                     runner, gr_cfg, width=4, steps_upper=5, prefix_len=1024
                 )
             )
+
+            create_context.assert_called_once_with(runner, gr_cfg, max_batch=1)
 
             # Session created with correct params
             MockSession.assert_called_once_with(

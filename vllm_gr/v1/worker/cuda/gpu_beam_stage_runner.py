@@ -48,7 +48,7 @@ from vllm_gr.ops.cuda.unconstrained_topk_mcap import (
     unconstrained_topk_mcap_out as unconstrained_topk_out,
 )
 from vllm_gr.ops.sliced_logits import get_vocab_slice
-from vllm_gr.v1.attention.backends.beam_prefix_policy import configured_fa_version
+from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.v1.beam.batch_contracts import (
     BEAM_BATCH_PROTOCOL_VERSION,
     SUPPORTED_BEAM_BATCH_SIZES,
@@ -382,6 +382,7 @@ class _HeadLogits:
 
 
 if TYPE_CHECKING:
+    from vllm_gr.platforms.interface import BeamDecodeMetadataBuilder
     from vllm_gr.v1.worker.cuda.streaming_constrained_head import (
         StreamingConstrainedHead,
     )
@@ -447,6 +448,8 @@ class GPUBeamStageRunner:
         bindings: tuple[BeamRequestBinding, ...],
         backend: CUDAConstraintBackend | VersionedConstraintTable | None,
         hooks: CudaStageHooks,
+        *,
+        decode_metadata_builder: BeamDecodeMetadataBuilder,
         trie_ids: tuple[int, ...] | None = None,
     ):
         expected = tuple(range(len(bindings)))
@@ -515,10 +518,19 @@ class GPUBeamStageRunner:
         host = getattr(worker, "vllm_config", None)
         self.gr_settings = deployment_for(host)
         self._unit_temperature = True
-        self.explicit_fa_version = configured_fa_version(host)
+        self.build_decode_metadata = decode_metadata_builder
         settings = self.gr_settings
         slice_request = 0
-        if backend is None and self.hooks.supports_transposed_head:
+        self.full_vocabulary_selector = None
+        if beam.state.device.type == "musa":
+            from vllm_gr.platforms.musa.topk import full_vocabulary_topk_out
+
+            self.full_vocabulary_selector = full_vocabulary_topk_out
+        if (
+            backend is None
+            and self.full_vocabulary_selector is None
+            and self.hooks.supports_transposed_head
+        ):
             slice_request = (
                 SLICE_AUTO if settings.head_slice == "auto" else cast(int, settings.head_slice)
             )
@@ -694,10 +706,9 @@ class GPUBeamStageRunner:
         )
 
     def _bind_attention(self, m: GRStageMetadata) -> None:
-        from vllm_gr.v1.attention.backends.beam_attn_gpu import (
+        from vllm_gr.v1.attention.backends.beam_attn_metadata_async import (
             GPUBeamAttentionBatch,
         )
-        from vllm_gr.v1.attention.backends.cuda.metadata import build_async
 
         if self.prepared is None or self.prepared.metadata != m or self.inputs is None:
             raise RuntimeError(
@@ -706,11 +717,7 @@ class GPUBeamStageRunner:
         worker = self.worker
         views = self.inputs.upload(self.prepared)
         self.device_positions = views["positions"]
-        self.metadata = build_async(
-            prefix_policy=self.gr_settings.prefix_policy,
-            prefix_min_chain_us=self.gr_settings.prefix_min_chain_us,
-            explicit_fa_version=self.explicit_fa_version,
-            prefix_calibrations=getattr(self.worker, "_gr_prefix_calibrations", None),
+        self.metadata = self.build_decode_metadata(
             layout=self.prepared.layout,
             views=views,
             session=GPUBeamAttentionBatch(
@@ -971,6 +978,13 @@ class GPUBeamStageRunner:
                             device_step=self.constraint_steps,
                             specialize_steps=self.hooks.specialize_constraint_steps,
                         )
+                elif self.full_vocabulary_selector is not None:
+                    self.full_vocabulary_selector(
+                        model_output[:rows],
+                        self.temperatures[:rows],
+                        *candidates,
+                        self.counts[:rows],
+                    )
                 else:
                     sliced = self.hidden is not None
                     logits = None if sliced else model_output[:rows]
@@ -1237,7 +1251,6 @@ def get_stage_runner(
     dispatch_session = validate_dispatch_session(scheduler_output)
     stages = validate_dispatch(scheduler_output, session=dispatch_session)
     (m,) = stages
-    from vllm_gr.v1.attention.backends.cuda.context import create_beam_context
     from vllm_gr.v1.worker.gr_context import _get_gr_config
 
     cfg = _get_gr_config(worker)
@@ -1247,7 +1260,7 @@ def get_stage_runner(
         raise ValueError("Scheduler and Worker Asynchronous scheduling execution capacities differ")
     parallel = worker.parallel_config
     if (
-        torch.device(worker.device).type != "cuda"
+        torch.device(worker.device).type not in ("cuda", "musa")
         or not worker.vllm_config.scheduler_config.async_scheduling
         or parallel.tensor_parallel_size != 1
         or parallel.pipeline_parallel_size != 1
@@ -1260,7 +1273,7 @@ def get_stage_runner(
         or cfg.beam_max_decode_steps < m.beam_params.max_tokens
     ):
         raise ValueError(
-            "persistent GR requires CUDA async, TP/PP/DP=1, FP16/BF16 and matching capacity"
+            "persistent GR requires CUDA or MUSA with async scheduling, TP/PP/DP=1, FP16/BF16 and matching capacity"
         )
     backend = getattr(worker, "constraint_backend", None)
     current = current_backend(backend)
@@ -1353,7 +1366,9 @@ def get_stage_runner(
         raise ValueError("multi-trie execution requires the initial batch request")
     context = getattr(worker, "_beam_context", None)
     if context is None:
-        context = create_beam_context(worker, cfg, max_batch=max(SUPPORTED_BATCH_SIZES))
+        context = get_current_gr_platform().create_beam_context(
+            worker, cfg, max_batch=max(SUPPORTED_BATCH_SIZES)
+        )
         worker._beam_context = context
     if (
         context.registry.num_active_sessions
@@ -1445,6 +1460,11 @@ def get_stage_runner(
     # reserving sessions, so the same Worker can admit a subsequent request.
     # A reused adapter retains its original hooks instance.
     hooks = None if reuse_adapter else hooks_type(worker)
+    decode_metadata_builder = (
+        None
+        if reuse_adapter
+        else get_current_gr_platform().get_beam_decode_metadata_builder(worker)
+    )
     cache_cleared = False
     if (cache and not cache_matches) or (
         cache_matches and cache.get(view.batch_size) is existing and not reuse_adapter
@@ -1536,10 +1556,16 @@ def get_stage_runner(
         context._gr_execution_owner = adapter
         workspace.execution_owner = adapter
     else:
-        assert hooks is not None
+        assert hooks is not None and decode_metadata_builder is not None
         hooks.prepare_new_adapter(view)
         adapter = GPUBeamStageRunner(
-            worker, beam, binding_tuple, backend, hooks=hooks, trie_ids=trie_ids
+            worker,
+            beam,
+            binding_tuple,
+            backend,
+            hooks=hooks,
+            decode_metadata_builder=decode_metadata_builder,
+            trie_ids=trie_ids,
         )
     if dynamic_requested:
         if adapter.dynamic is None:

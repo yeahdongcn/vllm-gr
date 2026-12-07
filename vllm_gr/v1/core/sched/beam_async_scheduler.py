@@ -228,7 +228,11 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
     if owner is None and cache is None:
         yield
         return
-    waiting, skipped = scheduler.waiting, scheduler.skipped_waiting
+    queues = {
+        name: getattr(scheduler, name)
+        for name in ("waiting", "skipped_waiting", "kv_holding_waiting")
+        if hasattr(scheduler, name)
+    }
     budget = scheduler.max_num_scheduled_tokens
     manager = scheduler.kv_cache_manager
     owner_ids = owner.request_ids if owner is not None else ()
@@ -252,14 +256,15 @@ def gr_admission(scheduler: Any) -> Iterator[None]:
 
         try:
             if owner is not None:
-                scheduler.waiting = _AdmissionQueue(waiting, owner_ids)
-                scheduler.skipped_waiting = _AdmissionQueue(skipped, owner_ids)
+                for name, queue in queues.items():
+                    setattr(scheduler, name, _AdmissionQueue(queue, owner_ids))
                 if not can_issue_gr_stage(scheduler, owner):
                     scheduler.max_num_scheduled_tokens = 0
                 manager.allocate_slots = reserve
             yield
         finally:
-            scheduler.waiting, scheduler.skipped_waiting = waiting, skipped
+            for name, queue in queues.items():
+                setattr(scheduler, name, queue)
             scheduler.max_num_scheduled_tokens = budget
             if owner is not None:
                 manager.allocate_slots = allocate

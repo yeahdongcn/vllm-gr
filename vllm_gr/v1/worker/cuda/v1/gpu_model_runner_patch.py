@@ -9,9 +9,7 @@ from functools import wraps
 import torch
 from vllm.logger import init_logger
 
-from vllm_gr.v1.attention.backends.cuda.context import (
-    create_beam_context as _create_beam_context,
-)
+from vllm_gr.platforms import get_current_gr_platform
 from vllm_gr.v1.beam.dispatch import GR_STAGE_OUTPUT_ATTR
 from vllm_gr.v1.beam.execution_batch import (
     BeamBatchExecutionView,
@@ -251,7 +249,7 @@ def _capture_create_dummy_context(
 
     from vllm_gr.v1.beam.session import BeamSearchSession
 
-    context = _create_beam_context(runner, gr_cfg, max_batch=1)
+    context = get_current_gr_platform().create_beam_context(runner, gr_cfg, max_batch=1)
     slot = context.registry.allocate(_BEAM_DUMMY_REQ_ID, beam_width=width, prefix_len=prefix_len)
     session = BeamSearchSession(session_id=_BEAM_DUMMY_REQ_ID, slot=slot, context=context)
     session.begin_session(width, prefix_len)
